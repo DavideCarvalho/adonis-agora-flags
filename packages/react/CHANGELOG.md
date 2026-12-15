@@ -1,5 +1,11 @@
 # @adonis-agora/flags-react
 
+## 1.0.1
+
+### Patch Changes
+
+- [#49](https://github.com/DavideCarvalho/adonis-agora-flags/pull/49) [`7105f92`](https://github.com/DavideCarvalho/adonis-agora-flags/commit/7105f92c8ba2555968b617c11ae5817a8bd2cecd) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - chore(deps): refresh dependency versions within patch/minor ranges.
+
 ## 1.0.0
 
 ### Major Changes

@@ -1,5 +1,13 @@
 # @adonis-agora/flags
 
+## 1.1.4
+
+### Patch Changes
+
+- [#49](https://github.com/DavideCarvalho/adonis-agora-flags/pull/49) [`7105f92`](https://github.com/DavideCarvalho/adonis-agora-flags/commit/7105f92c8ba2555968b617c11ae5817a8bd2cecd) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - chore(deps): refresh dependency versions within patch/minor ranges.
+- Updated dependencies [[`7105f92`](https://github.com/DavideCarvalho/adonis-agora-flags/commit/7105f92c8ba2555968b617c11ae5817a8bd2cecd)]:
+  - @adonis-agora/flags-core@1.0.1
+
 ## 1.1.3
 
 ### Patch Changes

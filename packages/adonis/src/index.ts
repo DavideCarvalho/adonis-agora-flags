@@ -1,4 +1,4 @@
-export const VERSION = '1.1.3';
+export const VERSION = '1.1.4';
 
 export type {
   EvaluationContext,
