@@ -90,6 +90,27 @@ A capability can use `*` wildcards. A `*` segment matches any one segment, and a
 
 Nothing else is implied: `flags:events:write` does not allow `flags:ruleset:read`, and `flags:*` does not allow another product's capabilities.
 
+### Realtime push (optional)
+
+Ruleset changes can be pushed to tenants and browsers instead of waiting for the next poll. Configure one transport on the control-plane and on each tenant (or standalone app):
+
+```ts title="config/flags.ts (flags server)"
+export default defineConfig({
+  topology: 'control-plane',
+  realtime: { transport: 'socket', channel: 'flags/ruleset', intervalMs: 30_000 },
+  // …controlPlane, flags
+})
+```
+
+| `realtime` | Transport | Needs |
+|---|---|---|
+| unset, `false`, `'poll'` | HTTP polling only | nothing |
+| `'transmit'` (or legacy `true`) | `@adonisjs/transmit` (SSE) | optional peer installed and configured on the server |
+| `'socket'` | `@adonisjs/socket` (WebSocket) | optional peer installed and configured on the server |
+| `{ transport, channel?, intervalMs?, middleware?, socket? }` | as selected | `channel` defaults to `flags/ruleset`; socket event is `ruleset` |
+
+The payload is `{ version }` (`{ version, environment }` on a multi-environment control-plane). If the selected transport is not installed/configured, the server warns once (`[flags] …`) and degrades to HTTP polling; it never crashes. The native `/v1/ruleset/stream` and browser `/v1/client/stream` endpoints stay available. With `@adonisjs/socket`, the library registers its own `flags/ruleset` channel class (extending `BaseChannel`) into the socket router — the app does not declare that channel — but `@adonisjs/socket`'s generated `#generated/socket_channels` manifest must exist for its provider boot.
+
 ## A tenant
 
 With `@adonis-agora/authkit-client` configured in the app (its `service: { name, clientId, clientSecret }` and issuer in `config/authkit_client.ts`), one line is enough:
@@ -133,26 +154,20 @@ export default defineConfig({
       resource: 'urn:agora:flags',
     }),
     snapshotPath: 'storage/flags/ruleset.json',
+    // Optional: legacy native SSE. Prefer top-level `realtime` (see above).
+    // stream: true,
+    // Legacy poll interval (ms). Overrides `realtime.intervalMs` when set.
+    // intervalMs: 5000,
   },
+  // Match the control-plane's transport: 'transmit' | 'socket' | 'poll' | false,
+  // or { transport, channel?, intervalMs?, socket?: { url?, path? } }.
+  // realtime: 'socket',
 })
 ```
 
-`tenant.token` takes a string (a shared secret), a function returning a token, or an object with `get()`. `authkitTenantToken` finds authkit's token endpoint through discovery, caches the token and refreshes it before it expires.
+The app reads flags exactly as before (`ctx.flags`, the service). `snapshotPath` keeps the last ruleset on disk, so an app that boots while the server is down still serves real targeting.
 
-`tenant.url` also takes a function resolving the URL. authkit-client's `tenantOf` already gives one; write it yourself only when you set the other fields by hand:
-
-```ts title="config/flags.ts (an app)"
-import { controlPlaneUrl } from '@adonis-agora/authkit-client'
-
-tenant: {
-  url: controlPlaneUrl({ issuer: env.get('AUTHKIT_ISSUER'), resource: 'urn:agora:flags' }),
-  // …
-}
-```
-
-It is resolved before the first request and resolved again (its `refresh()`) when the control plane stops answering or answers 404. `node ace agora:doctor --deep` reports whether it resolves.
-
-The app reads flags exactly as before (`ctx.flags`, the service). Changes arrive within milliseconds over the stream; polling is the fallback. `snapshotPath` keeps the last ruleset on disk, so an app that boots while the server is down still serves real targeting.
+By default a tenant **polls only** (every 5 seconds unless `tenant.intervalMs` or `realtime.intervalMs` is set). Set `realtime` to `'transmit'` or `'socket'` (with the matching optional peer available to the tenant) for push updates; the polling timer keeps running as a fallback, defaulting to 30 seconds with a push transport. Precedence: an explicit top-level `realtime` wins over legacy `tenant.stream: true`; an explicit `tenant.intervalMs` wins over `realtime.intervalMs`. Legacy `tenant.stream: true` keeps the control-plane's native `/v1/ruleset/stream` SSE when `realtime` is not set. For `transmit`, the tenant uses the `@adonisjs/transmit` HTTP endpoints (`/__transmit/subscribe`, `/__transmit/events`, `/__transmit/unsubscribe`) at the control-plane origin with its bearer token; for `socket`, it connects to the control-plane origin on path `/socket` with the token as a `?token=` query parameter. If a push transport fails, the tenant warns once and keeps polling.
 
 A tenant has no store, sinks or console: edit flags on the control-plane. It publishes its declarations at boot, so the console knows its flags.
 
@@ -208,7 +223,7 @@ Browsers never use it. `remoteFlags`, browser tokens and OFREP always talk to th
 
 | Driver | Events (push) | Ruleset (watch) | Needs |
 | --- | --- | --- | --- |
-| `tenantTransports.http({ url?, fetch?, timeoutMs? })` (default) | `POST` | `ETag` + server-sent events | nothing |
+| `tenantTransports.http({ url?, fetch?, timeoutMs? })` (default) | `POST` | `ETag` (legacy SSE with `stream: true`) | nothing |
 | `tenantTransports.queue({ queue?, connection? })` | ✅ jobs | — (HTTP) | `@adonisjs/queue` |
 | `tenantTransports.bullmq({ connection, prefix? })` | ✅ jobs | — (HTTP) | `bullmq` + `ioredis` |
 | `tenantTransports.redis({ connection?, prefix? })` | ✅ stream | ✅ key + pub/sub | `@adonisjs/redis` |

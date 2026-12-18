@@ -81,6 +81,22 @@ export {
   identities,
 } from './identity.js';
 export { FlagsManager, FlagsScope, type TrackOptions } from './manager.js';
+export {
+  createRealtimeBroadcaster,
+  DEFAULT_POLL_INTERVAL_MS,
+  DEFAULT_REALTIME_CHANNEL,
+  DEFAULT_SOCKET_EVENT,
+  DEFAULT_SOCKET_PATH,
+  ensureSocketChannel,
+  type NormalizedRealtime,
+  normalizeRealtime,
+  type RealtimeBroadcaster,
+  type RealtimeConfig,
+  type RealtimeConfigObject,
+  type RealtimeMessage,
+  type RealtimeTransport,
+  type RealtimeTransportChoice,
+} from './realtime.js';
 export { Relay } from './relay/relay.js';
 export { FlagsWorker } from './relay/worker.js';
 export { createRuntime, type FlagsRuntime, lucidContext } from './runtime.js';

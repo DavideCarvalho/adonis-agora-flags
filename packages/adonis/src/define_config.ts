@@ -12,6 +12,7 @@ import type { BufferOptions } from './events/buffer.js';
 import type { FlagEvent } from './events/event.js';
 import type { ConsoleCommandsOption } from './federation/console.js';
 import type { FlagsIdentityProvider } from './identity.js';
+import type { RealtimeConfig } from './realtime.js';
 import type { RelayOptions } from './relay/relay.js';
 import { type ClickHouseOptions, ClickHouseSink } from './sinks/clickhouse.js';
 import { LucidSink } from './sinks/lucid_sink.js';
@@ -346,8 +347,14 @@ interface OwnedStateConfig {
   schema?: string;
   /** Postgres: partition the event log by month. Default `false`. Decide before first boot. */
   partitionEvents?: boolean;
-  /** Push ruleset changes to browsers through `@adonisjs/transmit`. Default `false`. */
-  realtime?: { channel?: string } | boolean;
+  /**
+   * Real-time ruleset updates for browsers and tenants:
+   * `true` → legacy `@adonisjs/transmit`; `'transmit' | 'socket'` → that optional peer;
+   * `false` / `'poll'` / unset → HTTP polling only;
+   * or `{ transport, channel?, intervalMs?, middleware?, socket? }`.
+   * A selected transport that is not installed/configured warns once and degrades to polling.
+   */
+  realtime?: RealtimeConfig;
   /**
    * Let another app's flags console (its `apps` in config/flags_dashboard.ts) show and change this
    * app's flags. Every instance listens on Redis (`@adonisjs/redis`); exactly one runs each change,
@@ -445,7 +452,12 @@ export interface TenantConfig<F extends Record<string, FlagDeclaration>> extends
     partition?: string;
     /** File for the last ruleset received (served when the control-plane is down at boot). */
     snapshotPath?: string;
+    /**
+     * Legacy: use the control-plane's native server-sent events. Prefer top-level `realtime`.
+     * Default `false` (HTTP polling) unless top-level `realtime` selects a transport.
+     */
     stream?: boolean;
+    /** Legacy poll interval (ms). Overrides `realtime.intervalMs` when set. */
     intervalMs?: number;
     capabilities?: string[];
   };
@@ -456,6 +468,16 @@ export interface TenantConfig<F extends Record<string, FlagDeclaration>> extends
    * run diagnostics). Evaluations are always emitted here, with `app` set to `tenant.partition`.
    */
   diagnostics?: 'control-plane' | 'local';
+  /**
+   * How this tenant learns about ruleset changes on the control-plane: `'transmit' | 'socket'`
+   * (needs the corresponding optional peer on both sides), `'poll'`/`false`/unset → HTTP polling,
+   * or `{ transport, channel?, intervalMs?, socket?: { url?, path? } }`.
+   *
+   * Precedence: top-level `realtime` wins over legacy `tenant.stream`; explicit `tenant.intervalMs`
+   * wins over `realtime.intervalMs`. Default polling interval: 30000ms with a push transport,
+   * 5000ms polling-only.
+   */
+  realtime?: RealtimeConfig;
   /** FORBIDDEN on a tenant: it owns no state; everything lives on the control-plane. */
   store?: never;
   transport?: never;

@@ -1,3 +1,19 @@
+import {
+  DEFAULT_POLL_INTERVAL_MS,
+  normalizeRemoteRealtime,
+  type RemoteRealtime,
+  type SocketChannelLike,
+  type SocketLike,
+  type TransmitLike,
+} from './realtime.js';
+
+export type {
+  RealtimeTransport,
+  RealtimeTransportChoice,
+  RemoteRealtime,
+  RemoteRealtimeConfig,
+} from './realtime.js';
+
 /** What a remote source exposes to React (through `useSyncExternalStore`). */
 export interface RemoteState {
   values: Record<string, unknown>;
@@ -23,7 +39,21 @@ interface CommonOptions {
   attributes?: Record<string, string | number | boolean>;
   /** Re-evaluate at least this often (ms). Default 30000; cheap thanks to ETags. */
   pollMs?: number;
-  /** Listen for changes over server-sent events. Default `true` where `EventSource` exists. */
+  /**
+   * Realtime push transport: `{ transmit }` / `'transmit'` uses the injected `transmit` client,
+   * `{ socket }` / `'socket'` uses the injected `socket` client, `'poll'`/`false`/unset polls only.
+   * An object accepts `{ transport, channel, intervalMs, event }`. When no push transport is
+   * configured, HTTP polling is the default (every 30s).
+   */
+  realtime?: RemoteRealtime;
+  /** Injected `@adonisjs/transmit-client`-like client for `realtime: 'transmit'`. */
+  transmit?: TransmitLike;
+  /** Injected `@adonisjs/socket/client`-like client for `realtime: 'socket'`. */
+  socket?: SocketLike;
+  /**
+   * Legacy: listen for changes over the native server-sent events endpoint. Opt-in (`true`); prefer
+   * `realtime`. Default `false` (polling only).
+   */
   stream?: boolean;
   fetch?: typeof fetch;
   EventSource?: typeof EventSource;
@@ -86,6 +116,9 @@ export class RemoteFlags {
   #timer: ReturnType<typeof setInterval> | undefined;
   #stream: EventSource | undefined;
   #reconnect: ReturnType<typeof setTimeout> | undefined;
+  #pushCleanup: (() => void) | undefined;
+  #pushGeneration = 0;
+  #warned = new Set<string>();
   #exposed = new Set<string>();
   #queue: QueuedEvent[] = [];
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -160,14 +193,7 @@ export class RemoteFlags {
     this.#session = undefined;
     this.#etag = undefined;
     this.#exposed.clear();
-    if (this.#started > 0 && this.#stream) {
-      this.#stream.close();
-      this.#stream = undefined;
-      const Source =
-        this.options.EventSource ??
-        (globalThis as { EventSource?: typeof EventSource }).EventSource;
-      if (Source) void this.#openStream(Source, 1000);
-    }
+    if (this.#started > 0) this.#startPush();
     return this.refresh();
   }
 
@@ -221,14 +247,14 @@ export class RemoteFlags {
     }
   }
 
-  /** Starts polling and streaming. Reference-counted: every provider calls start/stop. */
+  /** Starts polling and any configured push transport. Reference-counted: every provider calls start/stop. */
   start(): void {
     if (this.#started++ > 0) return;
     void this.refresh();
-    this.#timer = setInterval(() => void this.refresh(), this.options.pollMs ?? 30_000);
-    const Source =
-      this.options.EventSource ?? (globalThis as { EventSource?: typeof EventSource }).EventSource;
-    if (this.options.stream !== false && Source) void this.#openStream(Source, 1000);
+    const normalized = normalizeRemoteRealtime(this.options.realtime);
+    const intervalMs = this.options.pollMs ?? normalized.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.#timer = setInterval(() => void this.refresh(), intervalMs);
+    this.#startPush();
     if (typeof addEventListener === 'function') addEventListener('pagehide', this.#flushOnHide);
   }
 
@@ -236,26 +262,161 @@ export class RemoteFlags {
     if (--this.#started > 0) return;
     this.#started = 0;
     if (this.#timer) clearInterval(this.#timer);
-    if (this.#reconnect) clearTimeout(this.#reconnect);
-    this.#stream?.close();
-    this.#stream = undefined;
+    this.#timer = undefined;
+    this.#stopPush();
     if (typeof removeEventListener === 'function')
       removeEventListener('pagehide', this.#flushOnHide);
     void this.flush();
   }
 
-  async #openStream(Source: typeof EventSource, backoff: number) {
-    if (this.#started === 0) return;
+  #warnOnce(key: string, message: string) {
+    if (this.#warned.has(key)) return;
+    this.#warned.add(key);
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') console.warn(message);
+  }
+
+  #stopPush() {
+    this.#pushGeneration++;
+    if (this.#reconnect) clearTimeout(this.#reconnect);
+    this.#reconnect = undefined;
+    const cleanup = this.#pushCleanup;
+    this.#pushCleanup = undefined;
+    cleanup?.();
+    this.#stream = undefined;
+  }
+
+  #startPush() {
+    this.#stopPush();
+    const generation = ++this.#pushGeneration;
+    const raw = this.options.realtime;
+    if (raw === undefined) {
+      if (this.options.stream === true) {
+        const Source =
+          this.options.EventSource ??
+          (globalThis as { EventSource?: typeof EventSource }).EventSource;
+        if (Source) {
+          this.#pushCleanup = () => {
+            if (this.#reconnect) clearTimeout(this.#reconnect);
+            this.#reconnect = undefined;
+            this.#stream?.close();
+            this.#stream = undefined;
+          };
+          void this.#openStream(Source, 1000, generation);
+        }
+      }
+      return;
+    }
+    const normalized = normalizeRemoteRealtime(raw);
+    if (!normalized.transport) return;
+    const channel = normalized.channel;
+
+    if (normalized.transport === 'transmit') {
+      const transmit = this.options.transmit;
+      if (!transmit) {
+        this.#warnOnce(
+          'transmit',
+          '[flags] realtime transport "transmit" needs an injected Transmit client; falling back to polling',
+        );
+        return;
+      }
+      const subscription = transmit.subscription(channel);
+      let stopListening: (() => void) | undefined;
+      let deleted = false;
+      this.#pushCleanup = () => {
+        stopListening?.();
+        stopListening = undefined;
+        if (deleted) return;
+        deleted = true;
+        try {
+          void Promise.resolve(subscription.delete()).catch(() => {});
+        } catch {
+          // ignore
+        }
+      };
+      void Promise.resolve()
+        .then(() => subscription.create())
+        .then(() => {
+          if (this.#pushGeneration !== generation || this.#started === 0) return;
+          stopListening = subscription.onMessage<{ version?: string }>(() => void this.refresh());
+        })
+        .catch(() => {
+          if (this.#pushGeneration !== generation) return;
+          this.#warnOnce(
+            'transmit-failed',
+            '[flags] realtime transport "transmit" is unavailable; falling back to polling',
+          );
+          this.#stopPush();
+        });
+      return;
+    }
+
+    const socket = this.options.socket;
+    if (!socket) {
+      this.#warnOnce(
+        'socket',
+        '[flags] realtime transport "socket" needs an injected Socket client; falling back to polling',
+      );
+      return;
+    }
+    let channelInstance: SocketChannelLike | undefined;
+    let handler: (() => void) | undefined;
+    let offState: (() => void) | undefined;
+    let cleaned = false;
+    this.#pushCleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (channelInstance && handler) {
+        try {
+          channelInstance.stopListening?.(normalized.event, handler);
+        } catch {
+          // ignore
+        }
+      }
+      if (channelInstance) {
+        try {
+          void Promise.resolve(channelInstance.unsubscribe?.()).catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
+      if (typeof offState === 'function') offState();
+    };
+    offState = socket.onStateChange?.((state) => {
+      if (state === 'connected') void this.refresh();
+    });
+    void Promise.resolve()
+      .then(() => socket.connect?.())
+      .then(() => {
+        if (this.#pushGeneration !== generation || this.#started === 0) return;
+        channelInstance = socket.channel(channel);
+        handler = () => void this.refresh();
+        channelInstance.listen(normalized.event, handler);
+        return channelInstance.subscribe();
+      })
+      .catch(() => {
+        if (this.#pushGeneration !== generation) return;
+        this.#warnOnce(
+          'socket-failed',
+          '[flags] realtime transport "socket" is unavailable; falling back to polling',
+        );
+        this.#stopPush();
+      });
+  }
+
+  async #openStream(Source: typeof EventSource, backoff: number, generation: number) {
+    if (this.#started === 0 || this.#pushGeneration !== generation) return;
     let auth: { url: string; token: string };
     try {
       auth = await this.#auth();
     } catch {
+      if (this.#started === 0 || this.#pushGeneration !== generation) return;
       this.#reconnect = setTimeout(
-        () => void this.#openStream(Source, Math.min(backoff * 2, 60_000)),
+        () => void this.#openStream(Source, Math.min(backoff * 2, 60_000), generation),
         backoff,
       );
       return;
     }
+    if (this.#started === 0 || this.#pushGeneration !== generation) return;
     const stream = new Source(
       `${auth.url}/v1/client/stream?token=${encodeURIComponent(auth.token)}`,
     );
@@ -267,8 +428,9 @@ export class RemoteFlags {
       if (this.#stream !== stream) return;
       this.#stream = undefined;
       this.#session = undefined;
+      if (this.#started === 0 || this.#pushGeneration !== generation) return;
       this.#reconnect = setTimeout(
-        () => void this.#openStream(Source, Math.min(backoff * 2, 60_000)),
+        () => void this.#openStream(Source, Math.min(backoff * 2, 60_000), generation),
         backoff,
       );
     };

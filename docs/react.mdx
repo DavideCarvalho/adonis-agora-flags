@@ -68,7 +68,57 @@ Values are typed from your `config/flags.ts`. Keys are checked too once you turn
 
 ## Live updates
 
-Values follow every Inertia visit. To change them while the page stays open (a kill switch hiding a banner right away), set `realtime: true` in `config/flags.ts`, install `@adonisjs/transmit`, and hand the provider your Transmit client. It reloads the `flags` prop whenever the ruleset changes:
+Values follow every Inertia visit. To keep them fresh while the page stays open, realtime is configured on the providers that own the flag state — **`useFlags()` and the other hooks stay exactly the same**, with no extra hook to call:
+
+- `InertiaFlagsProvider` handles subscriptions and polling internally; when a ruleset changes it reloads the `flags` prop with `router.reload({ only: [prop] })`.
+- `remoteFlags(...)` handles it for the store it owns (below).
+
+**Polling is the default.** With no `realtime` prop, `InertiaFlagsProvider` reloads the flags prop every 30 seconds (HTTP polling). Tune or disable it with `pollMs` / `realtime={false}`:
+
+```tsx
+<InertiaFlagsProvider initialPage={props.initialPage} pollMs={15_000}>
+  <App {...props} />
+</InertiaFlagsProvider>
+```
+
+```tsx
+<InertiaFlagsProvider initialPage={props.initialPage} realtime={false}>
+  <App {...props} />
+</InertiaFlagsProvider>
+```
+
+### Push transports
+
+Choose a push transport in `config/flags.ts` and pass the matching client to the provider. If the server transport is unavailable, the server warns once and clients fall back to polling.
+
+| Server `config/flags.ts` | Provider prop | Needs |
+|---|---|---|
+| unset, `false` or `'poll'` | omitted / `'poll'` / `{ transport: 'poll' }` | nothing (HTTP polling, 30s default) |
+| `'transmit'` (or legacy `true`) | `realtime={{ transmit }}` | `@adonisjs/transmit` + `@adonisjs/transmit-client` |
+| `'socket'` | `realtime={{ socket }}` | `@adonisjs/socket` v1 |
+
+An object configures the channel and polling fallback interval:
+
+```ts title="config/flags.ts (server)"
+export default defineConfig({
+  flags: { /* … */ },
+  realtime: { transport: 'socket', channel: 'flags/ruleset', intervalMs: 30_000 },
+})
+```
+
+```tsx title="inertia/app.tsx"
+import { Socket } from '@adonisjs/socket/client'
+
+const socket = new Socket({ url: window.location.origin, path: '/socket' })
+
+<InertiaFlagsProvider initialPage={props.initialPage} realtime={{ socket }}>
+  <App {...props} />
+</InertiaFlagsProvider>
+```
+
+The injected client is yours: its URL, reconnect policy and authentication are configured on the client. The server pushes `{ version }` on `flags/ruleset` (event `ruleset` on sockets). `channel` on the provider (or inside `realtime`) must match the server's channel.
+
+With `@adonisjs/transmit`, the legacy form keeps working:
 
 ```tsx title="inertia/app.tsx"
 import { transmit } from '~/transmit'
@@ -78,13 +128,34 @@ import { transmit } from '~/transmit'
 </InertiaFlagsProvider>
 ```
 
-Inertia apps need nothing else: no `browser`, no token endpoint. Outside the provider, the same thing is a hook:
+#### `@adonisjs/socket` setup
+
+The library registers its own `flags/ruleset` channel class (extending `@adonisjs/socket`'s `BaseChannel`) into the `socket.router` when the provider boots — you do **not** need to create `app/channels/flags_channel.ts`. You still need to install and configure `@adonisjs/socket` itself:
+
+```sh
+node ace add @adonisjs/socket
+```
+
+That registers `SocketProvider` and its assembler hook. `SocketProvider.boot()` still requires the generated `#generated/socket_channels` manifest, even when the flags channel is registered by this library, so keep the socket codegen step (`node ace add @adonisjs/socket` / your build's socket channel manifest generation) in place.
+
+Authenticate the WebSocket upgrade in `config/socket.ts` as you would for any socket channel (e.g. `websocket.authenticate` reading the session or a token). Channel authorization middleware can be attached to the library channel through config:
+
+```ts title="config/flags.ts (server)"
+realtime: {
+  transport: 'socket',
+  channel: 'flags/ruleset',
+  middleware: [/* channel middleware functions/classes */],
+}
+```
+
+### `useFlagsRealtime` (deprecated escape hatch)
+
+`useFlagsRealtime` remains exported for custom wiring but is no longer needed with `InertiaFlagsProvider` or `remoteFlags`. It accepts `{ transmit, onChange }`, `{ socket, onChange }`, or `{ onChange, intervalMs }` (polling fallback, 30s default):
 
 ```tsx
-import { router } from '@inertiajs/react'
 import { useFlagsRealtime } from '@adonis-agora/flags-react'
 
-useFlagsRealtime({ transmit, onChange: () => router.reload({ only: ['flags'] }) })
+useFlagsRealtime({ socket, onChange: () => router.reload({ only: ['flags'] }) })
 ```
 
 ## Without Inertia: `remoteFlags`
@@ -146,7 +217,8 @@ The token is signed, not encrypted: the user can read their own subject and attr
 
 Where the flags API is depends on the [topology](/docs/central-server): on a standalone app it is the app itself; on a tenant, the token points the browser straight at the control-plane. The frontend code is the same either way.
 
-- Values arrive on mount, refresh every 30 seconds (an unchanged ruleset costs a `304`), and change instantly through a server-sent event stream.
+- Values arrive on mount and refresh every 30 seconds by default (an unchanged ruleset costs a `304`). Configure a push transport on `remoteFlags(...)` for instant updates; polling always stays on as the fallback.
+- With no `realtime` option, `remoteFlags` polls only. Pass `realtime: 'transmit'` + an injected `transmit` client, or `realtime: 'socket'` + an injected `socket` client (channel/event/interval via `realtime: { transport, channel, intervalMs, event }`). Clients handle their own URL, token and reconnect; the flags server must be configured with the matching `realtime` transport. If an injected client is missing or fails to subscribe, the source warns once and keeps polling. Legacy `stream: true` opts into the native SSE endpoint.
 - Until the first answer, hooks return their fallbacks; `useFlagsStatus()` tells you when values are ready.
 - Rendering an experiment flag (`useFlag`, `useFlagEnabled`, `<Flag>`) records the exposure once per page load. The server re-evaluates the flag, so the browser cannot report a variant it was not assigned.
 - `useTrack()` records conversions:
@@ -184,7 +256,9 @@ Keep `endpoint`: tokens last five minutes, and a page left open needs a new one.
 | `credentials` | `'include'` when the frontend is on another origin than the app (also allow it in `config/cors.ts`). Default `'same-origin'`. |
 | `initial` | A token already in the page, to skip the first request: `browserToken(ctx)` from `@adonis-agora/flags`. |
 | `attributes` | Conveniences (locale, screen). Merged under the token's identity: they cannot change who the user is, and rules on them must never gate access. |
-| `pollMs`, `stream` | Refresh interval (default 30 s) and the live stream (default on). |
+| `pollMs` | Refresh interval (default 30 s). |
+| `realtime`, `transmit`, `socket` | Push transport: `false`/`'poll'`/unset polls only; `'transmit'` or `{ transport: 'transmit', channel?, intervalMs? }` uses the injected `transmit` client; `'socket'` or `{ transport: 'socket', channel?, intervalMs?, event? }` uses the injected `socket` client. |
+| `stream` | Legacy native server-sent events; opt-in (`true`) and off by default. Prefer `realtime`. |
 
 ### Apps that hold their own token
 

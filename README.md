@@ -3,7 +3,7 @@
 Feature flags, A/B experiments and their analysis for AdonisJS — on the database you already have.
 
 - **Typed flags in code**, targeting in your database: percentage rollouts, rules, segments, overrides, prerequisites, kill switch.
-- **In-memory evaluation** everywhere; changes propagate in milliseconds (Postgres `LISTEN/NOTIFY`, SSE for connected apps).
+- **In-memory evaluation** everywhere; changes propagate in milliseconds (Postgres `LISTEN/NOTIFY`, plus configurable realtime push over `@adonisjs/transmit`, `@adonisjs/socket`, native SSE, or HTTP polling).
 - **Experiments with real statistics**: exposures and conversions through a transactional event log, SRM checks, CUPED, always-valid sequential tests, guardrails, layers and a global holdout.
 - **Grows with you**: Postgres/MySQL/SQLite → Parquet + DuckDB → ClickHouse, plus PostHog; a central flags server for many apps, authenticated with authkit.
 - **Speaks OpenFeature**, including OFREP.

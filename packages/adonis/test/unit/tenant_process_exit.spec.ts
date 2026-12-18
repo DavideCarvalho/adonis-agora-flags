@@ -57,7 +57,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function tenantApp(environment: 'console' | 'web', base: string) {
+async function tenantApp(environment: 'console' | 'web', base: string, stream?: boolean) {
   const ignitor = new IgnitorFactory()
     .merge({
       rcFileContents: { providers: [() => import('../../providers/flags_provider.js')] },
@@ -65,7 +65,12 @@ async function tenantApp(environment: 'console' | 'web', base: string) {
         flags: defineConfig({
           topology: 'tenant',
           flags: {},
-          tenant: { url: base, token: 's3cret', partition: 'shop' },
+          tenant: {
+            url: base,
+            token: 's3cret',
+            partition: 'shop',
+            ...(stream !== undefined ? { stream } : {}),
+          },
         }),
       },
     })
@@ -98,10 +103,24 @@ describe('§12 tenant clients never keep a process alive', () => {
     expect(runtime.source.status().mode).toBe('poll');
   });
 
-  it('a web server holds the stream, and terminating closes it', async () => {
+  it('a web server polls by default and opens no stream', async () => {
     const plane = await fakeControlPlane();
     cleanups.push(() => plane.close());
     const app = await tenantApp('web', plane.base);
+    const runtime = (await app.container.make('flags.runtime')) as unknown as {
+      source: { status(): { mode: string } };
+    };
+    await settle();
+    expect(plane.fetches).toBe(1);
+    expect(plane.streams).toHaveLength(0);
+    expect(runtime.source.status().mode).toBe('poll');
+    await app.terminate();
+  });
+
+  it('a web server holds the legacy stream when tenant.stream is on, and terminating closes it', async () => {
+    const plane = await fakeControlPlane();
+    cleanups.push(() => plane.close());
+    const app = await tenantApp('web', plane.base, true);
     await app.container.make('flags.runtime');
     await settle();
     expect(plane.streams).toHaveLength(1);

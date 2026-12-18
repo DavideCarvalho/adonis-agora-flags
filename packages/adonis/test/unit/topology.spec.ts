@@ -70,7 +70,7 @@ describe('control-plane and tenant', () => {
     rmSync(snapshotDir, { recursive: true, force: true });
   });
 
-  const startTenant = (token = 's3cret', url = `${base}/_flags`) =>
+  const startTenant = (token = 's3cret', url = `${base}/_flags`, stream = true) =>
     createRuntime(
       defineConfig({
         topology: 'tenant',
@@ -80,6 +80,7 @@ describe('control-plane and tenant', () => {
           token,
           partition: 'shop',
           snapshotPath: join(snapshotDir, 'ruleset.json'),
+          stream,
           intervalMs: 60_000,
         },
       }),

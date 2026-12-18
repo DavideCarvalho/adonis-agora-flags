@@ -11,7 +11,7 @@ import { hasRuntime } from '../../src/services/accessor.js';
 
 const BASE_URL = new URL('./tmp/', import.meta.url);
 
-async function bootApp() {
+async function bootApp(realtime?: 'transmit' | 'socket') {
   const ignitor = new IgnitorFactory()
     .merge({
       rcFileContents: { providers: [() => import('../../providers/flags_provider.js')] },
@@ -25,6 +25,7 @@ async function bootApp() {
           store: stores.memory({ production: { flags: {} } }),
           transport: transports.memory(),
           dispatcher: 'in-process',
+          ...(realtime ? { realtime } : {}),
         }),
       },
     })
@@ -119,5 +120,15 @@ describe('provider', () => {
     await app.terminate();
     app = undefined;
     expect(hasRuntime()).toBe(false);
+  });
+
+  it('warns and degrades to polling when the selected realtime peer is not configured', async () => {
+    app = await bootApp('socket');
+    const manager = (await app.container.make('flags.manager')) as FlagsManager;
+    expect(manager).toBeDefined();
+    const runtime = (await app.container.make('flags.runtime')) as FlagsRuntime;
+    await runtime.admin!.turnOn('new_player', { id: 'test' });
+    await manager.refresh();
+    expect(await manager.for('u1').enabled('new_player')).toBe(true);
   });
 });

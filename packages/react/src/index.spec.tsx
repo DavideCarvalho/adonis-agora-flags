@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   Flag,
   FlagsProvider,
+  type FlagsRealtimeOptions,
+  type SocketLike,
   type TransmitLike,
   useFlag,
   useFlagEnabled,
@@ -22,6 +24,11 @@ function Probe() {
 }
 
 function Live(props: { transmit: TransmitLike; onChange: (version: string) => void }) {
+  useFlagsRealtime(props);
+  return null;
+}
+
+function LiveWith(props: FlagsRealtimeOptions) {
   useFlagsRealtime(props);
   return null;
 }
@@ -80,5 +87,62 @@ describe('flags-react', () => {
     view.unmount();
     expect(handler).toBeUndefined();
     expect(deleted).toHaveBeenCalled();
+  });
+
+  it('subscribes to a socket channel and cleans up the channel on unmount', async () => {
+    let handler: ((message: unknown) => void) | undefined;
+    const connect = vi.fn(async () => {});
+    const listen = vi.fn((_event: string, fn: (message: unknown) => void) => {
+      handler = fn;
+    });
+    const subscribe = vi.fn(async () => {});
+    const unsubscribe = vi.fn(async () => {});
+    const stopListening = vi.fn();
+    const disconnect = vi.fn();
+    const socket: SocketLike = {
+      connect,
+      disconnect,
+      onStateChange: () => () => {},
+      channel: (name) => {
+        expect(name).toBe('flags/ruleset');
+        return { listen, subscribe, unsubscribe, stopListening };
+      },
+    };
+    const onChange = vi.fn();
+    const view = render(<LiveWith socket={socket} onChange={onChange} />);
+    await act(async () => {});
+    expect(connect).toHaveBeenCalled();
+    expect(listen).toHaveBeenCalledWith('ruleset', expect.any(Function));
+    expect(subscribe).toHaveBeenCalled();
+    handler!({ version: '4' });
+    expect(onChange).toHaveBeenCalledWith('4');
+    view.unmount();
+    expect(stopListening).toHaveBeenCalledWith('ruleset', expect.any(Function));
+    expect(unsubscribe).toHaveBeenCalled();
+    // A shared socket client is not disconnected; only the channel subscription is released.
+    expect(disconnect).not.toHaveBeenCalled();
+  });
+
+  it('polls by default when no realtime transport is configured', () => {
+    vi.useFakeTimers();
+    try {
+      const onChange = vi.fn();
+      const view = render(<LiveWith onChange={onChange} intervalMs={1000} />);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(onChange).toHaveBeenCalledWith('');
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(onChange).toHaveBeenCalledTimes(2);
+      view.unmount();
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(onChange).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

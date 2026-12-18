@@ -41,6 +41,18 @@ const flagsConfig = defineConfig({
   experiments: {
     // checkout_v2: { metrics: ['conversion', 'revenue'], guardrails: [] },
   },
+
+  /**
+   * Realtime ruleset updates for browsers and tenants:
+   * 'transmit' (@adonisjs/transmit) or 'socket' (@adonisjs/socket) push changes;
+   * false / 'poll' / unset uses HTTP polling only (the default).
+   * A transport that is not installed/configured warns once and degrades to polling.
+   */
+  realtime: {
+    transport: 'poll',
+    channel: 'flags/ruleset',
+    intervalMs: 30_000,
+  },
 })
 
 export default flagsConfig

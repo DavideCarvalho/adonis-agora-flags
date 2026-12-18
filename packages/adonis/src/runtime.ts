@@ -18,6 +18,7 @@ import { enrichers as builtInEnrichers, type Enricher, runEnrichers } from './en
 import { EventBuffer } from './events/buffer.js';
 import type { BrowserTokens } from './http/browser_tokens.js';
 import { FlagsManager } from './manager.js';
+import { normalizeRealtime, type RealtimeConfig } from './realtime.js';
 import { Relay } from './relay/relay.js';
 import { LucidResultsCache, MemoryResultsCache, type ResultsCache } from './relay/results_cache.js';
 import { FlagsWorker } from './relay/worker.js';
@@ -29,6 +30,7 @@ import { LucidStore } from './stores/lucid_store.js';
 import { MemoryStore } from './stores/memory_store.js';
 import type { FlagsStore } from './stores/store.js';
 import { PushEventTransport, tenantTransports } from './tenant_transports/index.js';
+import { createRealtimeRulesetChannel } from './tenant_transports/realtime.js';
 import type { RulesetChannel, TenantLinkContext, TenantPush } from './tenant_transports/types.js';
 import { resolveTenantFields, type TenantSources } from './topology/authkit_tenant.js';
 import { RemoteSource } from './topology/remote_source.js';
@@ -114,14 +116,17 @@ async function lucidAvailable(ctx: FactoryContext): Promise<boolean> {
   }
 }
 
-/** Opens a tenant's push and watch channels from `tenant.transport` / `tenant.watch`. */
+/** Opens a tenant's push and watch channels from `tenant.transport` / `tenant.watch` / `realtime`. */
 async function openTenantLinks(
   tenant: ResolvedTenant,
   url: ControlPlaneAddress | undefined,
   token: TokenSource,
   ctx: FactoryContext,
   logger: Logger | undefined,
+  realtime: RealtimeConfig | undefined,
+  environment: string,
 ): Promise<{ push: TenantPush; watch: RulesetChannel }> {
+  const normalized = realtime !== undefined ? normalizeRealtime(realtime) : undefined;
   const pushDriver = tenant.transport ?? tenantTransports.http();
   const watchDriver =
     tenant.watch ??
@@ -141,7 +146,24 @@ async function openTenantLinks(
     redis: (connection) => ctx.redis(connection),
   };
   const push = await pushDriver.push(linkCtx);
-  const watch = await watchDriver.watch(linkCtx);
+  let watch: RulesetChannel;
+  if (tenant.watch === undefined && normalized?.transport) {
+    // Real-time push: fetch keeps the HTTP ETag protocol; the subscription uses transmit/socket.
+    const base = await tenantTransports.http({ stream: false }).watch(linkCtx);
+    watch = createRealtimeRulesetChannel(base, normalized, {
+      url,
+      token,
+      partition: tenant.partition,
+      environment,
+    });
+  } else if (tenant.transport === undefined && tenant.watch === undefined) {
+    // Default polling; legacy `tenant.stream: true` opts into the HTTP SSE stream when `realtime`
+    // does not select a push transport.
+    const stream = normalized === undefined && tenant.stream === true;
+    watch = await tenantTransports.http({ stream }).watch(linkCtx);
+  } else {
+    watch = await watchDriver.watch(linkCtx);
+  }
   return { push, watch };
 }
 
@@ -207,7 +229,18 @@ export async function createRuntime(
     const token = resolveTenantToken(tenant.token);
     const controlPlaneUrl =
       tenant.url !== undefined ? new ControlPlaneAddress(tenant.url) : undefined;
-    const links = await openTenantLinks(tenant, controlPlaneUrl, token, ctx, logger);
+    const realtime = config.realtime;
+    const realtimeNormalized = realtime !== undefined ? normalizeRealtime(realtime) : undefined;
+    const links = await openTenantLinks(
+      tenant,
+      controlPlaneUrl,
+      token,
+      ctx,
+      logger,
+      realtime,
+      environment,
+    );
+    const intervalMs = tenant.intervalMs ?? realtimeNormalized?.intervalMs;
     const source = new RemoteSource({
       channel: links.watch,
       ...(tenant.snapshotPath ? { snapshotPath: tenant.snapshotPath } : {}),
@@ -216,10 +249,12 @@ export async function createRuntime(
       // exits on its own (§12).
       ...(options.listen === false
         ? { stream: false }
-        : tenant.stream !== undefined
-          ? { stream: tenant.stream }
-          : {}),
-      ...(tenant.intervalMs !== undefined ? { intervalMs: tenant.intervalMs } : {}),
+        : realtimeNormalized?.transport
+          ? {}
+          : tenant.stream !== undefined
+            ? { stream: tenant.stream }
+            : {}),
+      ...(intervalMs !== undefined ? { intervalMs } : {}),
       onError: (error) => logger?.warn(`[flags] control-plane: ${(error as Error).message}`),
     });
     const transport = new PushEventTransport(links.push);

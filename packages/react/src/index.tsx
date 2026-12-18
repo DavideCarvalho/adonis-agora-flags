@@ -8,13 +8,42 @@ import {
   useRef,
   useSyncExternalStore,
 } from 'react';
+import {
+  DEFAULT_POLL_INTERVAL_MS,
+  DEFAULT_SOCKET_EVENT,
+  type FlagsRealtimeOptions,
+  resolveRealtimeTransport,
+  type SocketChannelLike,
+} from './realtime.js';
 import type { RemoteFlags } from './remote.js';
 
+export {
+  DEFAULT_POLL_INTERVAL_MS,
+  DEFAULT_REALTIME_CHANNEL,
+  DEFAULT_SOCKET_EVENT,
+  type FlagsRealtimeBaseOptions,
+  type FlagsRealtimeOptions,
+  type InertiaFlagsRealtime,
+  type NormalizedRemoteRealtime,
+  normalizeRemoteRealtime,
+  type PollRealtimeOptions,
+  type RealtimeTransport,
+  type RealtimeTransportChoice,
+  resolveRealtimeTransport,
+  type SocketChannelLike,
+  type SocketLike,
+  type SocketRealtimeOptions,
+  type TransmitLike,
+  type TransmitRealtimeOptions,
+  type TransmitSubscriptionLike,
+} from './realtime.js';
 export {
   type BrowserToken,
   type EndpointOptions,
   RemoteFlags,
   type RemoteFlagsOptions,
+  type RemoteRealtime,
+  type RemoteRealtimeConfig,
   type RemoteState,
   remoteFlags,
   type TokenOptions,
@@ -157,50 +186,132 @@ export function Flag({
   return <>{show ? children : fallback}</>;
 }
 
-/** The part of `@adonisjs/transmit-client` this hook uses. */
-export interface TransmitLike {
-  subscription(channel: string): {
-    create(): Promise<void>;
-    onMessage<T>(handler: (message: T) => void): () => void;
-    delete(): Promise<void>;
-  };
-}
-
 /**
- * Live updates for the `values` (Inertia) mode: when the server's ruleset changes (config
- * `realtime: true`), calls `onChange` — typically an Inertia partial reload of the `flags` prop.
- * Remote sources update themselves.
+ * Low-level live-update helper kept for backward compatibility. Most apps should not call it:
+ * `InertiaFlagsProvider` handles realtime internally from its single `realtime` prop, and
+ * `remoteFlags(...)` with `realtime` updates its own store — plain `useFlags()` stays live.
+ *
+ * Supports a Transmit subscription, a `@adonisjs/socket/client`-like socket, or polling fallback
+ * (the default when no push client is configured: `intervalMs` default 30000).
  *
  * ```tsx
  * useFlagsRealtime({ transmit, onChange: () => router.reload({ only: ['flags'] }) })
+ * useFlagsRealtime({ socket, onChange: () => router.reload({ only: ['flags'] }) })
+ * useFlagsRealtime({ onChange: () => router.reload({ only: ['flags'] }), intervalMs: 30_000 })
  * ```
+ *
+ * @deprecated Wire `realtime` on `InertiaFlagsProvider` or `remoteFlags(...)` and read with `useFlags()`.
  */
-export function useFlagsRealtime(options: {
-  transmit: TransmitLike;
-  onChange: (version: string) => void;
-  /** Must match the server's `realtime.channel`. Default `flags/ruleset`. */
-  channel?: string;
-}) {
+export function useFlagsRealtime(options: FlagsRealtimeOptions) {
   const onChange = useRef(options.onChange);
   onChange.current = options.onChange;
   const channel = options.channel ?? 'flags/ruleset';
-  const transmit = options.transmit;
+  const intervalMs = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const transport = resolveRealtimeTransport(options);
+  const transmit = 'transmit' in options ? options.transmit : undefined;
+  const socket = 'socket' in options ? options.socket : undefined;
+  const event =
+    'event' in options && typeof options.event === 'string' ? options.event : DEFAULT_SOCKET_EVENT;
+  const warned = useRef(new Set<string>());
+
   useEffect(() => {
-    const subscription = transmit.subscription(channel);
-    let stop: (() => void) | undefined;
     let cancelled = false;
-    void subscription.create().then(() => {
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let stopPush: (() => void) | undefined;
+    const emit = (version: string) => onChange.current(version);
+    const startPolling = () => {
+      if (cancelled || pollTimer) return;
+      pollTimer = setInterval(() => emit(''), intervalMs);
+    };
+    const stopPolling = () => {
+      if (!pollTimer) return;
+      clearInterval(pollTimer);
+      pollTimer = undefined;
+    };
+    const fallback = (name: string) => {
       if (cancelled) return;
-      stop = subscription.onMessage<{ version: string }>((message) =>
-        onChange.current(message.version),
-      );
-    });
+      if (!warned.current.has(name)) {
+        warned.current.add(name);
+        console.warn(
+          `[flags] realtime transport "${name}" is unavailable; falling back to polling`,
+        );
+      }
+      startPolling();
+    };
+
+    if (transport === 'transmit' && transmit) {
+      const subscription = transmit.subscription(channel);
+      let stopListening: (() => void) | undefined;
+      void Promise.resolve()
+        .then(() => subscription.create())
+        .then(() => {
+          if (cancelled) return;
+          stopListening = subscription.onMessage<{ version?: string }>((message) =>
+            emit(message?.version ?? ''),
+          );
+        })
+        .catch(() => fallback('transmit'));
+      stopPush = () => {
+        stopListening?.();
+        try {
+          void Promise.resolve(subscription.delete()).catch(() => {});
+        } catch {
+          // ignore
+        }
+      };
+    } else if (transport === 'socket' && socket) {
+      let channelInstance: SocketChannelLike | undefined;
+      let handler: ((data: unknown) => void) | undefined;
+      let offState: (() => void) | undefined;
+      void Promise.resolve()
+        .then(() => socket.connect?.())
+        .then(() => {
+          if (cancelled) return;
+          channelInstance = socket.channel(channel);
+          handler = (data: unknown) => {
+            const version =
+              data && typeof data === 'object' && 'version' in data
+                ? String((data as { version?: unknown }).version ?? '')
+                : '';
+            emit(version);
+          };
+          channelInstance.listen(event, handler);
+          return channelInstance.subscribe();
+        })
+        .catch(() => fallback('socket'));
+      offState = socket.onStateChange?.((state) => {
+        if (state === 'disconnected') startPolling();
+        else if (state === 'connected') stopPolling();
+      });
+      stopPush = () => {
+        if (channelInstance && handler) {
+          try {
+            channelInstance.stopListening?.(event, handler);
+          } catch {
+            // ignore
+          }
+        }
+        if (channelInstance) {
+          try {
+            void Promise.resolve(channelInstance.unsubscribe?.()).catch(() => {});
+          } catch {
+            // ignore
+          }
+        }
+        if (typeof offState === 'function') offState();
+      };
+    } else if (transport !== 'poll') {
+      fallback(transport);
+    } else {
+      startPolling();
+    }
+
     return () => {
       cancelled = true;
-      stop?.();
-      void subscription.delete();
+      stopPolling();
+      stopPush?.();
     };
-  }, [transmit, channel]);
+  }, [transport, transmit, socket, channel, event, intervalMs]);
 }
 
 /** A frozen copy of the values, for non-React code paths. */

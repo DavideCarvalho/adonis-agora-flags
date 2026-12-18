@@ -25,6 +25,14 @@ import { appKeyOf, browserSecret, registerBrowser, releaseSecret } from '../src/
 import { ControlPlane } from '../src/http/control_plane.js';
 import { registerEdgeTag } from '../src/http/edge_tag.js';
 import type { FlagsManager } from '../src/manager.js';
+import {
+  bridgeRealtime,
+  type ContainerLike,
+  createRealtimeBroadcaster,
+  normalizeRealtime,
+  type RealtimeConfig,
+  type RealtimeDeps,
+} from '../src/realtime.js';
 import { createRuntime, type FlagsRuntime } from '../src/runtime.js';
 import { setRuntime } from '../src/services/accessor.js';
 import type { SqlDatabase } from '../src/sql.js';
@@ -58,6 +66,7 @@ export default class FlagsProvider {
   #consoleCommands: RedisConsoleChannel | undefined;
   /** Set during `boot()` when `consoleCommands` resolved: starts the channel in `ready()`. */
   #startConsoleCommands: (() => Promise<void>) | undefined;
+  #unsubscribeRealtime: (() => void) | undefined;
 
   constructor(protected app: ApplicationService) {}
 
@@ -130,8 +139,17 @@ export default class FlagsProvider {
       ) {
         await this.#startBackground(runtime, logger);
       }
-      const realtime = (config as { realtime?: { channel?: string } | boolean }).realtime;
-      if (realtime) await this.#realtime(runtime, realtime, logger);
+      // Tenants configure `realtime` for their RemoteSource in `runtime.ts`; only state owners
+      // broadcast ruleset changes. Ace commands and the REPL never need a push transport.
+      const realtime = (config as { realtime?: RealtimeConfig }).realtime;
+      if (
+        ownsState &&
+        realtime !== undefined &&
+        environment !== 'console' &&
+        environment !== 'repl'
+      ) {
+        await this.#realtime(runtime, realtime, logger);
+      }
       return runtime;
     })();
     return this.#building;
@@ -173,22 +191,23 @@ export default class FlagsProvider {
 
   async #realtime(
     runtime: FlagsRuntime,
-    realtime: { channel?: string } | boolean,
+    realtime: RealtimeConfig,
     logger: { warn(message: string): void },
   ) {
-    const channel = (typeof realtime === 'object' && realtime.channel) || 'flags/ruleset';
-    try {
-      const transmit = (
-        (await import('@adonisjs/transmit/services/main')) as unknown as {
-          default: { broadcast(channel: string, payload: Record<string, unknown>): void };
-        }
-      ).default;
-      runtime.source.onChange((ruleset) =>
-        transmit.broadcast(channel, { version: ruleset.version }),
-      );
-    } catch {
-      logger.warn('[flags] realtime is on but @adonisjs/transmit is not installed/configured');
-    }
+    const normalized = normalizeRealtime(realtime);
+    if (!normalized.transport) return;
+    const deps: RealtimeDeps = {
+      logger,
+      container: this.app.container as unknown as ContainerLike,
+    };
+    const broadcaster = await createRealtimeBroadcaster(normalized, deps);
+    if (!broadcaster) return;
+    // A control-plane can serve tenants in several environments: include the flags environment
+    // so subscribers can ignore changes that are not theirs. Standalone keeps `{ version }`.
+    const includeEnvironment =
+      runtime.topology === 'control-plane' ? runtime.manager.environment : undefined;
+    this.#unsubscribeRealtime?.();
+    this.#unsubscribeRealtime = bridgeRealtime(runtime.source, broadcaster, includeEnvironment);
   }
 
   async boot() {
@@ -406,6 +425,8 @@ export default class FlagsProvider {
   }
 
   async shutdown() {
+    this.#unsubscribeRealtime?.();
+    this.#unsubscribeRealtime = undefined;
     this.#startConsoleCommands = undefined;
     await this.#consoleCommands?.close();
     this.#consoleCommands = undefined;

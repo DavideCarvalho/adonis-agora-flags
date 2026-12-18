@@ -1,6 +1,15 @@
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Flag, FlagsProvider, remoteFlags, useFlag, useFlagsStatus, useTrack } from './index.js';
+import {
+  Flag,
+  FlagsProvider,
+  remoteFlags,
+  type SocketLike,
+  type TransmitLike,
+  useFlag,
+  useFlagsStatus,
+  useTrack,
+} from './index.js';
 
 afterEach(cleanup);
 
@@ -138,6 +147,7 @@ describe('remote source', () => {
       url: 'https://flags.test/_flags',
       token: () => `tok-${++n}`,
       fetch: server.fetch,
+      stream: true,
       EventSource: FakeEventSource as never,
     });
     vi.useFakeTimers();
@@ -156,6 +166,182 @@ describe('remote source', () => {
     } finally {
       source.stop();
       vi.useRealTimers();
+    }
+  });
+
+  it('polls by default when no realtime transport or legacy stream is configured', async () => {
+    const server = fakeServer({ values: { banner: 'snow' } });
+    const source = remoteFlags({
+      url: 'https://flags.test/_flags',
+      token: 't',
+      fetch: server.fetch,
+      pollMs: 20,
+    });
+    render(
+      <FlagsProvider source={source}>
+        <Banner />
+      </FlagsProvider>,
+    );
+    await waitFor(() => expect(screen.getByRole('button').textContent).toBe('snow'));
+    server.change({ banner: 'lights' });
+    await waitFor(() => expect(screen.getByRole('button').textContent).toBe('lights'), {
+      timeout: 2000,
+    });
+  });
+
+  it('subscribes to transmit when configured and cleans up on stop', async () => {
+    const server = fakeServer({ values: { banner: 'snow' } });
+    let handler: ((message: unknown) => void) | undefined;
+    const removed = vi.fn(() => {
+      handler = undefined;
+    });
+    const deleted = vi.fn(async () => {});
+    const created = vi.fn(async () => {});
+    const channels: string[] = [];
+    const transmit: TransmitLike = {
+      subscription: (channel) => {
+        channels.push(channel);
+        return {
+          create: created,
+          onMessage: (fn) => {
+            handler = fn as (message: unknown) => void;
+            return removed;
+          },
+          delete: deleted,
+        };
+      },
+    };
+    const source = remoteFlags({
+      url: 'https://flags.test/_flags',
+      token: 't',
+      fetch: server.fetch,
+      realtime: 'transmit',
+      transmit,
+    });
+    const view = render(
+      <FlagsProvider source={source}>
+        <Banner />
+      </FlagsProvider>,
+    );
+    await waitFor(() => expect(handler).toBeDefined());
+    expect(channels).toEqual(['flags/ruleset']);
+    expect(created).toHaveBeenCalled();
+    server.change({ banner: 'lights' });
+    await act(async () => {
+      handler!({ version: '2' });
+    });
+    await waitFor(() => expect(screen.getByRole('button').textContent).toBe('lights'));
+    view.unmount();
+    expect(removed).toHaveBeenCalled();
+    expect(deleted).toHaveBeenCalled();
+  });
+
+  it('re-subscribes cleanly on reload without duplicating transmit subscriptions', async () => {
+    const server = fakeServer({ values: { banner: 'snow' } });
+    const deleted = vi.fn(async () => {});
+    let subscriptions = 0;
+    let handler: ((message: unknown) => void) | undefined;
+    const transmit: TransmitLike = {
+      subscription: () => {
+        subscriptions++;
+        return {
+          create: async () => {},
+          onMessage: (fn) => {
+            handler = fn as (message: unknown) => void;
+            return () => {};
+          },
+          delete: deleted,
+        };
+      },
+    };
+    const source = remoteFlags({
+      url: 'https://flags.test/_flags',
+      token: 't',
+      fetch: server.fetch,
+      realtime: 'transmit',
+      transmit,
+    });
+    source.start();
+    await waitFor(() => expect(handler).toBeDefined());
+    await act(() => source.reload());
+    await waitFor(() => expect(subscriptions).toBe(2));
+    expect(deleted).toHaveBeenCalledTimes(1);
+    source.stop();
+    expect(deleted).toHaveBeenCalledTimes(2);
+  });
+
+  it('subscribes to a socket when configured, refreshes on the ruleset event and cleans up', async () => {
+    const server = fakeServer({ values: { banner: 'snow' } });
+    let handler: ((data: unknown) => void) | undefined;
+    const unsubscribe = vi.fn(async () => {});
+    const stopListening = vi.fn();
+    const disconnect = vi.fn();
+    const socket: SocketLike = {
+      connect: async () => {},
+      disconnect,
+      channel: (name) => {
+        expect(name).toBe('flags/ruleset');
+        return {
+          listen: (event, fn) => {
+            expect(event).toBe('ruleset');
+            handler = fn;
+          },
+          subscribe: async () => {},
+          unsubscribe,
+          stopListening,
+        };
+      },
+    };
+    const source = remoteFlags({
+      url: 'https://flags.test/_flags',
+      token: 't',
+      fetch: server.fetch,
+      realtime: { transport: 'socket', channel: 'flags/ruleset' },
+      socket,
+    });
+    const view = render(
+      <FlagsProvider source={source}>
+        <Banner />
+      </FlagsProvider>,
+    );
+    await waitFor(() => expect(handler).toBeDefined());
+    server.change({ banner: 'lights' });
+    await act(async () => {
+      handler!({ version: '2' });
+    });
+    await waitFor(() => expect(screen.getByRole('button').textContent).toBe('lights'));
+    view.unmount();
+    expect(stopListening).toHaveBeenCalledWith('ruleset', expect.any(Function));
+    expect(unsubscribe).toHaveBeenCalled();
+    expect(disconnect).not.toHaveBeenCalled();
+  });
+
+  it('warns once and keeps polling when a configured client is missing', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const server = fakeServer({ values: { banner: 'snow' } });
+      const source = remoteFlags({
+        url: 'https://flags.test/_flags',
+        token: 't',
+        fetch: server.fetch,
+        realtime: 'socket',
+        pollMs: 20,
+      });
+      const view = render(
+        <FlagsProvider source={source}>
+          <Banner />
+        </FlagsProvider>,
+      );
+      await waitFor(() => expect(screen.getByRole('button').textContent).toBe('snow'));
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toMatch(/^\[flags\].*socket/);
+      server.change({ banner: 'lights' });
+      await waitFor(() => expect(screen.getByRole('button').textContent).toBe('lights'), {
+        timeout: 2000,
+      });
+      view.unmount();
+    } finally {
+      warn.mockRestore();
     }
   });
 });

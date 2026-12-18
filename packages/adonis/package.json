@@ -121,6 +121,7 @@
     "@adonisjs/lucid": "^22.4.0",
     "@adonisjs/queue": ">=0.7.0 <1.0.0",
     "@adonisjs/redis": "^10.0.0 || ^11.0.0",
+    "@adonisjs/socket": "^1.0.0",
     "@adonisjs/transmit": "^3.0.0",
     "@duckdb/node-api": ">=1.4.0-r.0",
     "@openfeature/server-sdk": "^1.17.0",
@@ -142,6 +143,9 @@
       "optional": true
     },
     "@adonisjs/redis": {
+      "optional": true
+    },
+    "@adonisjs/socket": {
       "optional": true
     },
     "@adonisjs/transmit": {
