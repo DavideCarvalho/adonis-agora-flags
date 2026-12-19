@@ -658,6 +658,9 @@ function federatedRuntime(store: FlagsStore, profile: FlagsConsoleProfile): Flag
     // `meta` only says whether the app has one; its results are asked of the app itself.
     ...(profile.analytics ? { analytics: {} as AnalyticsBackend } : {}),
     enrichers: [],
+    async reload() {
+      return config;
+    },
     async close() {},
   };
 }

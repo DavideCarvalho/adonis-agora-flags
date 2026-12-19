@@ -101,7 +101,7 @@ function bearer(ctx: HttpContext): string | undefined {
  */
 export class ControlPlane implements TenantMessageHandler {
   readonly prefix: string;
-  readonly maxMessageBytes: number;
+  maxMessageBytes: number;
   #cache = new Map<string, Ruleset>();
   #verify: (request: TenantVerifierRequest) => Promise<VerifiedTenant | null>;
   #dedupe: MessageDedupe = new MemoryDedupe();
@@ -112,13 +112,26 @@ export class ControlPlane implements TenantMessageHandler {
 
   constructor(
     private readonly runtime: FlagsRuntime,
-    private readonly options: ControlPlaneOptions,
+    private options: ControlPlaneOptions,
     /** Set when `browser` is configured: tenants fetch their browser signing keys. */
-    private readonly browserSecret?: string,
+    private browserSecret?: string,
   ) {
     this.prefix = (options.prefix ?? '/_flags').replace(/\/$/, '');
     this.#verify = resolveTenantVerifier(options.verifyTenant, options.make);
     this.maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
+  }
+
+  /**
+   * Applies reloaded `controlPlane` options in place (the routes mounted at boot stay the same;
+   * the provider refuses route-shape changes such as a different `prefix`). Broker links are
+   * restarted separately with {@link closeLinks} + {@link serveTransports}.
+   */
+  async update(options: ControlPlaneOptions, browserSecret?: string): Promise<void> {
+    const verify = resolveTenantVerifier(options.verifyTenant, options.make);
+    this.options = options;
+    this.#verify = verify;
+    this.maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
+    this.browserSecret = browserSecret;
   }
 
   /**
@@ -195,8 +208,13 @@ export class ControlPlane implements TenantMessageHandler {
     return this.#links;
   }
 
-  async close(): Promise<void> {
+  /** Closes the broker links (used when `controlPlane.transports` reloads). */
+  async closeLinks(): Promise<void> {
     for (const link of this.#links.splice(0)) await link.close?.();
+  }
+
+  async close(): Promise<void> {
+    await this.closeLinks();
     for (const watcher of this.#envWatchers.values()) watcher.stop();
     this.#envWatchers.clear();
   }

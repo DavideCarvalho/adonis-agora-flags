@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
+import { configProvider } from '@adonisjs/core';
 import type { ApplicationService } from '@adonisjs/core/types';
-import type { FlagsConfig } from '../src/define_config.js';
+import { defineConfig, type FactoryContext, type FlagsConfig } from '../src/define_config.js';
 import { registerDoctorChecks } from '../src/doctor/index.js';
 import { type DurableEngineLike, registerDurableWorkflows } from '../src/durable.js';
 import {
@@ -21,13 +22,25 @@ import {
   watchTenantConsoleKey,
 } from '../src/federation/console_auth.js';
 import type { RedisConsoleChannel, RedisLike } from '../src/federation/redis_channel.js';
-import { appKeyOf, browserSecret, registerBrowser, releaseSecret } from '../src/http/browser.js';
+import {
+  appKeyOf,
+  browserSecretOf,
+  rebindBrowser,
+  registerBrowser,
+  releaseSecret,
+} from '../src/http/browser.js';
 import { ControlPlane } from '../src/http/control_plane.js';
 import { registerEdgeTag } from '../src/http/edge_tag.js';
 import type { FlagsManager } from '../src/manager.js';
-import { createRuntime, type FlagsRuntime } from '../src/runtime.js';
+import {
+  createRuntime,
+  type FlagsRuntime,
+  stageRuntimeGeneration,
+  swapRuntimeGeneration,
+} from '../src/runtime.js';
 import { setRuntime } from '../src/services/accessor.js';
 import type { SqlDatabase } from '../src/sql.js';
+import type { LinkLogger } from '../src/tenant_transports/types.js';
 import { TenantConfigError } from '../src/topology/authkit_tenant.js';
 import { resolveTenantVerifier, type VerifierMaker } from '../src/topology/verify.js';
 import type { RedisStreamClient } from '../src/transports/redis_transport.js';
@@ -58,6 +71,9 @@ export default class FlagsProvider {
   #consoleCommands: RedisConsoleChannel | undefined;
   /** Set during `boot()` when `consoleCommands` resolved: starts the channel in `ready()`. */
   #startConsoleCommands: (() => Promise<void>) | undefined;
+  #realtimeOff: (() => void) | undefined;
+  #ready = false;
+  #reloadQueue: Promise<void> = Promise.resolve();
 
   constructor(protected app: ApplicationService) {}
 
@@ -75,63 +91,75 @@ export default class FlagsProvider {
     return redis.connection(connection).ioConnection;
   }
 
-  #config(): FlagsConfig {
-    const config = this.app.config.get<FlagsConfig | undefined>('flags');
-    if (!config)
+  /**
+   * The raw `config/flags.ts` value: a plain config object, or a config provider
+   * (`configProvider.create(async (app) => ...)`) resolved again on every `reload()` so a config
+   * server / `@adonis-agora/config` can feed it.
+   */
+  async #configInput(): Promise<FlagsConfig> {
+    const raw = this.app.config.get<unknown>('flags');
+    if (raw === undefined || raw === null) {
       throw new Error('config/flags.ts is missing (node ace configure @adonis-agora/flags)');
-    return config;
+    }
+    const resolved = await configProvider.resolve<FlagsConfig>(this.app, raw);
+    const input = (resolved ?? raw) as FlagsConfig;
+    if (input === undefined || input === null) {
+      throw new Error('config/flags.ts is missing (node ace configure @adonis-agora/flags)');
+    }
+    return input;
+  }
+
+  async #resolveConfig(): Promise<FlagsConfig> {
+    return defineConfig(await this.#configInput()) as FlagsConfig;
+  }
+
+  #factoryContext(config: FlagsConfig): FactoryContext {
+    const container = this.app.container;
+    const ownsState = config.topology !== 'tenant';
+    const lucid = ownsState && container.hasBinding('lucid.db');
+    const appName = this.#packageName();
+    return {
+      app: this.app,
+      ...(appName ? { appName } : {}),
+      async db(connection?: string) {
+        if (!lucid) throw new Error('@adonisjs/lucid is not configured');
+        const db = (await container.make('lucid.db')) as unknown as {
+          connection(name?: string): SqlDatabase;
+        };
+        return db.connection(connection);
+      },
+      redis: (connection?: string) => this.#redis(connection),
+      autoCreateSchema: (config as { autoCreateSchema?: boolean }).autoCreateSchema ?? true,
+      partitionEvents: (config as { partitionEvents?: boolean }).partitionEvents ?? false,
+    };
   }
 
   #build(): Promise<FlagsRuntime> {
     this.#building ??= (async () => {
-      const config = this.#config();
+      const config = await this.#resolveConfig();
       const container = this.app.container;
       const logger = await container.make('logger');
       const environment = this.app.getEnvironment();
-      const ownsState = config.topology !== 'tenant';
-      const lucid = ownsState && container.hasBinding('lucid.db');
-      const runtime = await createRuntime(
-        config,
-        {
-          app: this.app,
-          ...(this.#packageName() ? { appName: this.#packageName() } : {}),
-          async db(connection?: string) {
-            if (!lucid) throw new Error('@adonisjs/lucid is not configured');
-            const db = (await container.make('lucid.db')) as unknown as {
-              connection(name?: string): SqlDatabase;
-            };
-            return db.connection(connection);
-          },
-          redis: (connection?: string) => this.#redis(connection),
-          autoCreateSchema: (config as { autoCreateSchema?: boolean }).autoCreateSchema ?? true,
-          partitionEvents: (config as { partitionEvents?: boolean }).partitionEvents ?? false,
-        },
-        {
-          logger,
-          // authkit-client's `tenantOf` fills the tenant fields config/flags.ts leaves out.
-          container,
-          // Timers run in servers and tests; one-shot ace commands only read and write.
-          start: true,
-          runWorker: false,
-          // A held LISTEN connection keeps `db.manager.closeAll()` waiting: ace commands
-          // (migration:run, db:seed…) would never exit.
-          listen: environment !== 'console' && environment !== 'repl',
-          onApplied: () => {},
-        },
-      );
+      const runtime = await createRuntime(config, this.#factoryContext(config), {
+        logger,
+        // authkit-client's `tenantOf` fills the tenant fields config/flags.ts leaves out.
+        container,
+        // Timers run in servers and tests; one-shot ace commands only read and write.
+        start: true,
+        runWorker: false,
+        // A held LISTEN connection keeps `db.manager.closeAll()` waiting: ace commands
+        // (migration:run, db:seed…) would never exit.
+        listen: environment !== 'console' && environment !== 'repl',
+        onApplied: () => {},
+        reload: (current, next) => this.#reload(current, next),
+      });
       this.#runtime = runtime;
       setRuntime(runtime);
 
-      if (
-        ownsState &&
-        runtime.role !== 'api' &&
-        environment !== 'console' &&
-        environment !== 'repl'
-      ) {
-        await this.#startBackground(runtime, logger);
-      }
+      const background = await this.#backgroundMode(config);
+      await this.#applyBackground(runtime, background, logger);
       const realtime = (config as { realtime?: { channel?: string } | boolean }).realtime;
-      if (realtime) await this.#realtime(runtime, realtime, logger);
+      if (realtime) this.#realtimeOff = await this.#attachRealtime(runtime, realtime, logger);
       return runtime;
     })();
     return this.#building;
@@ -151,18 +179,44 @@ export default class FlagsProvider {
     }
   }
 
-  async #startBackground(
-    runtime: FlagsRuntime,
-    logger: { warn(message: string): void; info(message: string): void },
-  ) {
-    const dispatcher = runtime.config.dispatcher ?? 'auto';
+  /** Decides where this process's background work runs for `config` (may throw on bad config). */
+  async #backgroundMode(config: FlagsConfig): Promise<{
+    mode: 'none' | 'worker' | 'durable';
+    engine?: DurableEngineLike;
+  }> {
+    const ownsState = config.topology !== 'tenant';
+    const role = config.role ?? 'all';
+    const environment = this.app.getEnvironment();
+    if (!ownsState || role === 'api' || environment === 'console' || environment === 'repl') {
+      return { mode: 'none' };
+    }
+    const dispatcher = config.dispatcher ?? 'auto';
     if (dispatcher !== 'in-process') {
       const engine = await this.#durableEngine();
-      if (engine && registerDurableWorkflows(engine, runtime)) {
+      if (engine && typeof engine.registerSchedules === 'function') {
+        return { mode: 'durable', engine };
+      }
+      if (dispatcher === 'durable') {
+        throw new Error(
+          '[flags] dispatcher "durable" needs @adonis-agora/durable with its provider registered (and a version with registerSchedules)',
+        );
+      }
+    }
+    return { mode: 'worker' };
+  }
+
+  async #applyBackground(
+    runtime: FlagsRuntime,
+    background: { mode: 'none' | 'worker' | 'durable'; engine?: DurableEngineLike },
+    logger: { warn(message: string): void; info(message: string): void },
+  ) {
+    if (background.mode === 'none') return;
+    if (background.mode === 'durable') {
+      if (background.engine && registerDurableWorkflows(background.engine, runtime)) {
         logger.info('[flags] background work runs as durable workflows');
         return;
       }
-      if (dispatcher === 'durable') {
+      if ((runtime.config.dispatcher ?? 'auto') === 'durable') {
         throw new Error(
           '[flags] dispatcher "durable" needs @adonis-agora/durable with its provider registered (and a version with registerSchedules)',
         );
@@ -171,11 +225,11 @@ export default class FlagsProvider {
     runtime.worker?.start();
   }
 
-  async #realtime(
+  async #attachRealtime(
     runtime: FlagsRuntime,
     realtime: { channel?: string } | boolean,
     logger: { warn(message: string): void },
-  ) {
+  ): Promise<(() => void) | undefined> {
     const channel = (typeof realtime === 'object' && realtime.channel) || 'flags/ruleset';
     try {
       const transmit = (
@@ -183,11 +237,12 @@ export default class FlagsProvider {
           default: { broadcast(channel: string, payload: Record<string, unknown>): void };
         }
       ).default;
-      runtime.source.onChange((ruleset) =>
+      return runtime.source.onChange((ruleset) =>
         transmit.broadcast(channel, { version: ruleset.version }),
       );
     } catch {
       logger.warn('[flags] realtime is on but @adonisjs/transmit is not installed/configured');
+      return undefined;
     }
   }
 
@@ -209,10 +264,10 @@ export default class FlagsProvider {
         logger.warn(error.message);
         return;
       }
-      const config = this.#config();
+      const config = runtime.config;
       // `@flag` in Edge views, when the app renders Edge at all.
       await registerEdgeTag();
-      const secret = browserSecret(runtime, await this.#appKey());
+      const secret = browserSecretOf(config, await this.#appKey());
       let controlPlane: ControlPlane | undefined;
       if (config.topology === 'control-plane') {
         const logger = await this.app.container.make('logger');
@@ -242,7 +297,7 @@ export default class FlagsProvider {
           logger.error(`[flags] tenant transports did not start: ${(error as Error).message}`);
         }
       }
-      await this.#answerConsoleCommands(runtime, config);
+      this.#startConsoleCommands = await this.#prepareConsoleCommands(runtime, config);
       if (runtime.role === 'worker') return;
       const router = await this.app.container.make('router');
       // The HTTP routes are mounted whatever tenant transports are configured: browsers, OFREP
@@ -266,11 +321,15 @@ export default class FlagsProvider {
    * started in `ready()`, by a web server only: ace commands, the REPL and tests never open its
    * Redis subscriptions. A Redis that cannot be reached is logged, not fatal.
    */
-  async #answerConsoleCommands(runtime: FlagsRuntime, config: FlagsConfig): Promise<void> {
+  async #prepareConsoleCommands(
+    runtime: FlagsRuntime,
+    config: FlagsConfig,
+    appName = runtime.manager.app,
+  ): Promise<(() => Promise<void>) | undefined> {
     if (config.topology === 'tenant') return;
     const environment = this.app.getEnvironment();
     if (environment === 'console' || environment === 'repl') return;
-    const option = resolveConsoleCommands(config.consoleCommands, runtime.manager.app);
+    const option = resolveConsoleCommands(config.consoleCommands, appName);
     if (!option) return;
     const logger = await this.app.container.make('logger');
     const make: VerifierMaker = (cls) => this.app.container.make(cls);
@@ -346,7 +405,7 @@ export default class FlagsProvider {
     // flags:console-key` prints the key).
     logger.info(`[@adonis-agora/flags] console commands: ${auth.modes.join(' + ')}; ${actions}`);
     const rejected = new Set<string>();
-    this.#startConsoleCommands = async () => {
+    return async () => {
       try {
         this.#consoleCommands = await answerConsoleCommands({
           client: (await this.#redis(option.connection)) as unknown as RedisLike,
@@ -379,10 +438,237 @@ export default class FlagsProvider {
 
   /** Starts the console command channel: a web server only, once it is ready. */
   async ready() {
+    this.#ready = true;
     if (this.app.getEnvironment() !== 'web') return;
+    await this.#maybeStartConsoleCommands();
+  }
+
+  async #maybeStartConsoleCommands() {
+    if (!this.#ready || this.app.getEnvironment() !== 'web') return;
     const start = this.#startConsoleCommands;
     this.#startConsoleCommands = undefined;
     await start?.();
+  }
+
+  #effectiveApp(config: FlagsConfig): string {
+    if (config.topology === 'tenant') return config.tenant?.partition ?? 'app';
+    return config.app ?? this.#packageName() ?? 'app';
+  }
+
+  #controlPlaneOptions(config: FlagsConfig, logger: LinkLogger) {
+    if (config.topology !== 'control-plane') return undefined;
+    return {
+      ...config.controlPlane,
+      verifyTenant: config.verifyTenant,
+      make: (cls: Parameters<VerifierMaker>[0]) => this.app.container.make(cls),
+      logger,
+    };
+  }
+
+  /**
+   * Refuses changes to the boot-time route/process shape. Topology and the mounted route prefixes
+   * cannot be re-registered on a running app; everything the runtime itself builds (store,
+   * transport, sinks, tenant links, declarations, environment, realtime, dispatcher, console
+   * commands, …) is reloadable.
+   */
+  #assertReloadable(current: FlagsConfig, next: FlagsConfig) {
+    const currentTopology = current.topology ?? 'standalone';
+    const nextTopology = next.topology ?? 'standalone';
+    if (currentTopology !== nextTopology) {
+      throw new Error(
+        `[flags] reload() cannot switch topology from "${currentTopology}" to "${nextTopology}"; restart the app`,
+      );
+    }
+    if (currentTopology === 'control-plane' && nextTopology === 'control-plane') {
+      const cur = (current.topology === 'control-plane' ? current.controlPlane : undefined) ?? {};
+      const nxt = (next.topology === 'control-plane' ? next.controlPlane : undefined) ?? {};
+      const curPrefix = (cur.prefix ?? '/_flags').replace(/\/$/, '');
+      const nxtPrefix = (nxt.prefix ?? '/_flags').replace(/\/$/, '');
+      if (curPrefix !== nxtPrefix) {
+        throw new Error(
+          `[flags] reload() cannot change controlPlane.prefix ("${curPrefix}" → "${nxtPrefix}"); restart the app`,
+        );
+      }
+      if ((cur.ofrep === false) !== (nxt.ofrep === false)) {
+        throw new Error('[flags] reload() cannot change controlPlane.ofrep; restart the app');
+      }
+      if (Boolean(cur.corsOrigins?.length) !== Boolean(nxt.corsOrigins?.length)) {
+        throw new Error(
+          '[flags] reload() cannot change whether controlPlane.corsOrigins is set; restart the app',
+        );
+      }
+    }
+    const curBrowser = current.browser;
+    const nextBrowser = next.browser;
+    if (Boolean(curBrowser) !== Boolean(nextBrowser)) {
+      throw new Error('[flags] reload() cannot enable or disable `browser`; restart the app');
+    }
+    if (curBrowser && nextBrowser) {
+      const tokenRoute = (browser: NonNullable<FlagsConfig['browser']>) =>
+        browser.tokenRoute === false ? false : (browser.tokenRoute ?? '/_flags/token');
+      if (tokenRoute(curBrowser) !== tokenRoute(nextBrowser)) {
+        throw new Error('[flags] reload() cannot change browser.tokenRoute; restart the app');
+      }
+      if (currentTopology !== 'tenant') {
+        const prefixOf = (config: FlagsConfig) =>
+          (
+            config.browser?.prefix ??
+            (config.topology === 'control-plane' ? config.controlPlane?.prefix : undefined) ??
+            '/_flags'
+          ).replace(/\/$/, '');
+        if (prefixOf(current) !== prefixOf(next)) {
+          throw new Error('[flags] reload() cannot change browser.prefix; restart the app');
+        }
+      }
+    }
+  }
+
+  #reload(runtime: FlagsRuntime, nextConfig?: FlagsConfig): Promise<FlagsConfig> {
+    const run = this.#reloadQueue.then(() => this.#doReload(runtime, nextConfig));
+    this.#reloadQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async #doReload(runtime: FlagsRuntime, nextConfig?: FlagsConfig): Promise<FlagsConfig> {
+    if (this.#runtime !== runtime) {
+      throw new Error(
+        "[@adonis-agora/flags] cannot reload: this runtime is no longer the app's active runtime",
+      );
+    }
+    const input = nextConfig !== undefined ? nextConfig : await this.#configInput();
+    const next = defineConfig(input as FlagsConfig) as FlagsConfig;
+    this.#assertReloadable(runtime.config, next);
+
+    const environment = this.app.getEnvironment();
+    const logger = await this.app.container.make('logger');
+    // Preflight every provider-owned piece that can fail before touching the live runtime.
+    const background = await this.#backgroundMode(next);
+    const appKey = await this.#appKey();
+    const nextBrowserSecret = browserSecretOf(next, appKey);
+    const nextConsoleStart = await this.#prepareConsoleCommands(
+      runtime,
+      next,
+      this.#effectiveApp(next),
+    );
+    const nextControlPlane = this.#controlPlaneOptions(next, logger);
+    if (nextControlPlane && this.#controlPlane) {
+      // validate the verifier shape before swapping: ControlPlane.update resolves it again
+      resolveTenantVerifier(nextControlPlane.verifyTenant, nextControlPlane.make);
+    }
+
+    // Build and start the replacement generation while the old one keeps serving. Invalid configs
+    // and factory/connection failures throw here, leaving the previous generation untouched.
+    const staged = await stageRuntimeGeneration(runtime, next, this.#factoryContext(next));
+    try {
+      await staged.start();
+    } catch (error) {
+      await staged.close().catch(() => {});
+      throw error;
+    }
+
+    const previous = swapRuntimeGeneration(runtime, staged);
+    const previousConfig = previous.config;
+    try {
+      this.#realtimeOff?.();
+      this.#realtimeOff = undefined;
+      await previous.worker?.stop();
+      await this.#consoleCommands?.close();
+      this.#consoleCommands = undefined;
+      this.#startConsoleCommands = undefined;
+
+      await this.#applyBackground(runtime, background, logger);
+      const realtime = (next as { realtime?: { channel?: string } | boolean }).realtime;
+      if (realtime) this.#realtimeOff = await this.#attachRealtime(runtime, realtime, logger);
+      if (nextControlPlane && this.#controlPlane) {
+        await this.#controlPlane.update(nextControlPlane, nextBrowserSecret);
+        await this.#controlPlane.closeLinks();
+        // Brokers tenants talk through (tenantTransports.*): in ace commands only the passive ones.
+        try {
+          await this.#controlPlane.serveTransports({
+            app: this.app,
+            redis: (connection) => this.#redis(connection),
+            passiveOnly: environment === 'console' || environment === 'repl',
+          });
+        } catch (error) {
+          logger.error(`[flags] tenant transports did not start: ${(error as Error).message}`);
+        }
+      }
+      if (next.browser) {
+        rebindBrowser(runtime, {
+          secret: nextBrowserSecret,
+          controlPlane: this.#controlPlane,
+          logger,
+        });
+      } else {
+        runtime.browser = undefined;
+      }
+      this.#startConsoleCommands = nextConsoleStart;
+      await this.#maybeStartConsoleCommands();
+      await previous.close().catch((error) => {
+        logger.warn(
+          `[flags] closing the previous runtime generation failed: ${(error as Error).message}`,
+        );
+      });
+    } catch (error) {
+      // Best effort rollback: previous generation is still alive (only its worker/console/realtime
+      // wiring was stopped), so put it back and restore what we can.
+      this.#realtimeOff?.();
+      this.#realtimeOff = undefined;
+      await runtime.worker?.stop().catch(() => {});
+      swapRuntimeGeneration(runtime, previous);
+      try {
+        await this.#applyBackground(runtime, await this.#backgroundMode(previousConfig), logger);
+        const oldRealtime = (previousConfig as { realtime?: { channel?: string } | boolean })
+          .realtime;
+        if (oldRealtime)
+          this.#realtimeOff = await this.#attachRealtime(runtime, oldRealtime, logger);
+      } catch {
+        // rollback is best effort; the error below reports the reload failure
+      }
+      try {
+        this.#startConsoleCommands = await this.#prepareConsoleCommands(
+          runtime,
+          previousConfig,
+          this.#effectiveApp(previousConfig),
+        );
+        await this.#maybeStartConsoleCommands();
+      } catch {
+        // ignore
+      }
+      try {
+        const oldKey = await this.#appKey();
+        const oldSecret = browserSecretOf(previousConfig, oldKey);
+        if (previousConfig.topology === 'control-plane' && this.#controlPlane) {
+          const oldOptions = this.#controlPlaneOptions(previousConfig, logger);
+          if (oldOptions) {
+            await this.#controlPlane.update(oldOptions, oldSecret);
+            await this.#controlPlane.closeLinks();
+            await this.#controlPlane.serveTransports({
+              app: this.app,
+              redis: (connection) => this.#redis(connection),
+              passiveOnly: environment === 'console' || environment === 'repl',
+            });
+          }
+        }
+        if (previousConfig.browser) {
+          rebindBrowser(runtime, {
+            secret: oldSecret,
+            controlPlane: this.#controlPlane,
+            logger,
+          });
+        } else {
+          runtime.browser = undefined;
+        }
+      } catch {
+        // rollback is best effort
+      }
+      await staged.close().catch(() => {});
+      throw error;
+    }
+    return staged.config;
   }
 
   /**
@@ -406,7 +692,10 @@ export default class FlagsProvider {
   }
 
   async shutdown() {
+    this.#realtimeOff?.();
+    this.#realtimeOff = undefined;
     this.#startConsoleCommands = undefined;
+    this.#ready = false;
     await this.#consoleCommands?.close();
     this.#consoleCommands = undefined;
     await this.#controlPlane?.close();

@@ -25,6 +25,73 @@ export interface RulesetSource {
   stop(): Promise<void>;
 }
 
+/**
+ * Stable view of the ruleset source across live config reloads: consumers (realtime broadcasts,
+ * control-plane streams, the manager) keep this instance and its listeners while a reload swaps the
+ * underlying source. When the new source carries a different ruleset version its listeners are
+ * notified once, as for any ruleset change.
+ */
+export class ReloadableRulesetSource implements RulesetSource {
+  #inner: RulesetSource | undefined;
+  #unsubscribe: (() => void) | undefined;
+  #listeners = new Set<(ruleset: Ruleset) => void>();
+
+  /** Points the view at `inner`, forwarding future changes; replaces the previous subscription. */
+  replace(inner: RulesetSource) {
+    const before = this.#inner?.current();
+    this.#unsubscribe?.();
+    this.#inner = inner;
+    this.#unsubscribe = inner.onChange((ruleset) => this.#emit(ruleset));
+    const after = inner.current();
+    if (before && after && before.version !== after.version) this.#emit(after);
+  }
+
+  #emit(ruleset: Ruleset) {
+    for (const listener of this.#listeners) {
+      try {
+        listener(ruleset);
+      } catch {
+        // A listener must never break reloading.
+      }
+    }
+  }
+
+  start(): Promise<void> {
+    return this.#inner?.start() ?? Promise.resolve();
+  }
+
+  current(): Ruleset {
+    return this.#inner?.current() ?? emptyRuleset('0');
+  }
+
+  refresh(): Promise<boolean> {
+    return this.#inner?.refresh() ?? Promise.resolve(false);
+  }
+
+  onChange(listener: (ruleset: Ruleset) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  status(): SourceStatus {
+    return (
+      this.#inner?.status() ?? {
+        version: '0',
+        loadedAt: null,
+        lastError: null,
+        stale: false,
+        mode: 'poll',
+      }
+    );
+  }
+
+  async stop(): Promise<void> {
+    this.#unsubscribe?.();
+    this.#unsubscribe = undefined;
+    await this.#inner?.stop();
+  }
+}
+
 abstract class BaseSource implements RulesetSource {
   protected ruleset: Ruleset = emptyRuleset('0');
   protected loadedAt: Date | null = null;

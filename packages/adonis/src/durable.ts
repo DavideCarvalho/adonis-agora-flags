@@ -38,27 +38,37 @@ export function registerDurableWorkflows(
   engine: DurableEngineLike,
   runtime: FlagsRuntime,
 ): boolean {
-  const worker = runtime.worker;
-  if (!worker) return false;
+  if (!runtime.worker) return false;
   if (!engine.registerSchedules) return false;
   const opts = { origin: PACKAGE_ORIGIN };
+  // Resolve the worker through the stable runtime on every run: a reload swaps the runtime's
+  // generation in place, and durable runs already scheduled must use the new one.
   engine.register(
     WORKFLOWS.relay,
     '1',
     async (_ctx, input: never) => {
-      const result = await worker.relaySink((input as { sink: string }).sink);
+      const sink = (input as { sink: string }).sink;
+      const worker = runtime.worker;
+      // A sink removed by a live reload may still have an old durable schedule; ignore it.
+      if (!worker?.options.relay?.sink(sink)) return;
+      const result = await worker.relaySink(sink);
       if (result?.error) throw new Error(result.error);
     },
     opts,
   );
-  engine.register(WORKFLOWS.schedules, '1', async () => void (await worker.runSchedules()), opts);
+  engine.register(
+    WORKFLOWS.schedules,
+    '1',
+    async () => void (await runtime.worker?.runSchedules()),
+    opts,
+  );
   engine.register(
     WORKFLOWS.results,
     '1',
-    async () => void (await worker.computeAllResults()),
+    async () => void (await runtime.worker?.computeAllResults()),
     opts,
   );
-  engine.register(WORKFLOWS.maintenance, '1', async () => worker.maintenance(), opts);
+  engine.register(WORKFLOWS.maintenance, '1', async () => runtime.worker?.maintenance(), opts);
 
   const config = runtime.config as { relay?: { intervalMs?: number }; resultsIntervalMs?: number };
   const relayInterval = config.relay?.intervalMs ?? 5000;
