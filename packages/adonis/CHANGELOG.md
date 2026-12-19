@@ -1,5 +1,11 @@
 # @adonis-agora/flags
 
+## 1.2.0
+
+### Minor Changes
+
+- [#51](https://github.com/DavideCarvalho/adonis-agora-flags/pull/51) [`267ce7e`](https://github.com/DavideCarvalho/adonis-agora-flags/commit/267ce7e1a6a87fcd637763b168fc510e68c04bbc) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Support `configProvider` resolution and live config reload on the main singleton (`reload(nextConfig?)`), with validation, atomic swap, rollback to the previous config on failure, and boot-only field guards.
+
 ## 1.1.4
 
 ### Patch Changes
