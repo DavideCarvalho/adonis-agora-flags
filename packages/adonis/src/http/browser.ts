@@ -1,4 +1,5 @@
 import type { HttpContext } from '@adonisjs/core/http';
+import type { FlagsConfig } from '../define_config.js';
 import type { FlagsRuntime } from '../runtime.js';
 import {
   type BrowserKeySource,
@@ -17,15 +18,20 @@ interface RouterLike {
 }
 
 /** The secret browser keys derive from: `browser.secret`, else the app key. */
-export function browserSecret(runtime: FlagsRuntime, appKey: unknown): string | undefined {
-  if (!runtime.config.browser || runtime.config.topology === 'tenant') return undefined;
-  const secret = runtime.config.browser.secret ?? releaseSecret(appKey);
+export function browserSecretOf(config: FlagsConfig, appKey: unknown): string | undefined {
+  if (!config.browser || config.topology === 'tenant') return undefined;
+  const secret = config.browser.secret ?? releaseSecret(appKey);
   if (!secret) {
     throw new Error(
       '[flags] `browser` needs a secret: set `browser.secret`, or APP_KEY in the app config',
     );
   }
   return secret;
+}
+
+/** The secret browser keys derive from: `browser.secret`, else the app key. */
+export function browserSecret(runtime: FlagsRuntime, appKey: unknown): string | undefined {
+  return browserSecretOf(runtime.config, appKey);
 }
 
 export function releaseSecret(value: unknown): string | undefined {
@@ -113,6 +119,54 @@ export async function appKeyOf(app: unknown): Promise<unknown> {
   return present(fromEnv) ? fromEnv : undefined;
 }
 
+type BrowserConfig = NonNullable<FlagsConfig['browser']>;
+
+interface BrowserTarget {
+  keys: BrowserKeySource;
+  url: string | ControlPlaneAddress;
+  prefix?: string;
+  apiOptions?: {
+    secret: string;
+    verifyUser: BrowserConfig['verifyUser'];
+    corsOrigins: string[] | undefined;
+  };
+}
+
+/** The mount state per runtime, so reloads update the existing routes instead of re-registering. */
+const browserMounts = new WeakMap<FlagsRuntime, { api?: BrowserApi }>();
+
+function browserTarget(
+  runtime: FlagsRuntime,
+  browser: BrowserConfig,
+  secret: string | undefined,
+): BrowserTarget {
+  const config = runtime.config;
+  const manager = runtime.manager;
+  if (config.topology === 'tenant') {
+    const address = runtime.controlPlaneUrl!;
+    return {
+      keys: remoteKeySource({ url: address, token: runtime.token!, partition: manager.app }),
+      url: browser.publicUrl ?? address,
+    };
+  }
+  const localSecret = secret!;
+  const prefix = (
+    browser.prefix ??
+    (config.topology === 'control-plane' ? config.controlPlane?.prefix : undefined) ??
+    '/_flags'
+  ).replace(/\/$/, '');
+  return {
+    keys: localKeySource(localSecret, manager.app, manager.environment),
+    url: browser.publicUrl ?? prefix,
+    prefix,
+    apiOptions: {
+      secret: localSecret,
+      verifyUser: browser.verifyUser,
+      corsOrigins: browser.corsOrigins,
+    },
+  };
+}
+
 /**
  * Mounts what `browser` in `config/flags.ts` asks for: the token endpoint on every topology, and the
  * flags API on standalone and control-plane apps.
@@ -130,42 +184,53 @@ export function registerBrowser(
   const browser = config.browser;
   if (!browser) return undefined;
   const manager = runtime.manager;
-  let keys: BrowserKeySource;
-  let url: string | ControlPlaneAddress;
-  if (config.topology === 'tenant') {
-    const address = runtime.controlPlaneUrl!;
-    keys = remoteKeySource({
-      url: address,
-      token: runtime.token!,
-      partition: manager.app,
-    });
-    url = browser.publicUrl ?? address;
-  } else {
-    const secret = options.secret!;
-    const prefix = (
-      browser.prefix ??
-      (config.topology === 'control-plane' ? config.controlPlane?.prefix : undefined) ??
-      '/_flags'
-    ).replace(/\/$/, '');
-    keys = localKeySource(secret, manager.app, manager.environment);
-    url = browser.publicUrl ?? prefix;
+  const target = browserTarget(runtime, browser, options.secret);
+  const mount: { api?: BrowserApi } = {};
+  if (config.topology !== 'tenant') {
     const rulesetOf = async (environment: string) => {
       if (options.controlPlane) return options.controlPlane.ruleset(environment);
       if (environment === manager.environment) return runtime.source.current();
       return runtime.store!.readRuleset(environment);
     };
-    new BrowserApi(runtime, rulesetOf, {
-      secret,
-      verifyUser: browser.verifyUser,
-      corsOrigins: browser.corsOrigins,
-    }).register(router, prefix);
+    const api = new BrowserApi(runtime, rulesetOf, target.apiOptions!);
+    api.register(router, target.prefix!);
+    mount.api = api;
   }
-  const tokens = new BrowserTokens(runtime, keys, url, browser, options.logger);
+  browserMounts.set(runtime, mount);
+  const tokens = new BrowserTokens(runtime, target.keys, target.url, browser, options.logger);
   if (browser.tokenRoute !== false) {
     router
-      .get(browser.tokenRoute ?? '/_flags/token', (ctx) => tokens.handle(ctx))
+      .get(browser.tokenRoute ?? '/_flags/token', (ctx) => (runtime.browser ?? tokens).handle(ctx))
       .as('flags.browser.token');
   }
+  return tokens;
+}
+
+/**
+ * Rebinds the browser wiring after a reload: routes stay where they were mounted (the provider
+ * refuses changes to the route shape), while the signing keys, secret, verifiers, CORS, TTL and
+ * public URL come from the new config.
+ */
+export function rebindBrowser(
+  runtime: FlagsRuntime,
+  options: {
+    secret?: string | undefined;
+    controlPlane?: ControlPlane | undefined;
+    logger?: { warn(message: string): void } | undefined;
+  },
+): BrowserTokens | undefined {
+  const browser = runtime.config.browser;
+  if (!browser) {
+    runtime.browser = undefined;
+    return undefined;
+  }
+  const target = browserTarget(runtime, browser, options.secret);
+  const mount = browserMounts.get(runtime);
+  if (runtime.config.topology !== 'tenant' && mount?.api && target.apiOptions) {
+    mount.api.updateOptions(target.apiOptions);
+  }
+  const tokens = new BrowserTokens(runtime, target.keys, target.url, browser, options.logger);
+  runtime.browser = tokens;
   return tokens;
 }
 

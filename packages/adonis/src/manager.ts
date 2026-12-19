@@ -9,6 +9,7 @@ import {
 import type { FlagsAdmin } from './admin.js';
 import { type ExperimentResults, HOLDOUT_VARIANT } from './analytics/results.js';
 import { effectiveDeclarations, type FlagDeclaration } from './declare.js';
+import type { FlagsConfig } from './define_config.js';
 import { type Enricher, runEnrichers } from './enrichers.js';
 import type { EventBuffer } from './events/buffer.js';
 import { EVENT_SCHEMA_VERSION, exposureId, type FlagEvent, uuidv7 } from './events/event.js';
@@ -59,8 +60,29 @@ type Overrides = Map<string, JsonValue>;
 export class FlagsManager {
   #fakes: Overrides | undefined;
   #warnedTransactional = false;
+  #reloadHandler: ((nextConfig?: FlagsConfig) => Promise<FlagsConfig>) | undefined;
 
-  constructor(readonly deps: ManagerDeps) {}
+  constructor(public deps: ManagerDeps) {}
+
+  /** @internal Binds the runtime reload entry point. */
+  bindReload(handler: (nextConfig?: FlagsConfig) => Promise<FlagsConfig>) {
+    this.#reloadHandler = handler;
+  }
+
+  /**
+   * Reloads `config/flags.ts` in place: the manager instance (and app code holding it) stays the
+   * same, only the config-dependent runtime resources are rebuilt. Without an argument the
+   * configured source (a configProvider, or `@adonis-agora/config`) is resolved again; pass a
+   * config to apply one directly. An invalid config throws and the current one keeps working.
+   */
+  async reload(nextConfig?: FlagsConfig): Promise<FlagsConfig> {
+    if (!this.#reloadHandler) {
+      throw new Error(
+        '[flags] reload() is only available on the manager built by createRuntime() or the flags provider',
+      );
+    }
+    return this.#reloadHandler(nextConfig);
+  }
 
   get environment() {
     return this.deps.environment;

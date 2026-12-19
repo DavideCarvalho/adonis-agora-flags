@@ -59,8 +59,14 @@ export class BrowserApi {
   constructor(
     private readonly runtime: FlagsRuntime,
     private readonly rulesetOf: (environment: string) => Promise<Ruleset>,
-    private readonly options: BrowserApiOptions,
+    private options: BrowserApiOptions,
   ) {}
+
+  /** Applies reloaded secret/verifiers/CORS options on the already-mounted routes. */
+  updateOptions(options: BrowserApiOptions): void {
+    this.options = options;
+    this.#clientFlags.clear();
+  }
 
   register(router: RouterLike, prefix: string) {
     const base = `${prefix}/v1/client`;
