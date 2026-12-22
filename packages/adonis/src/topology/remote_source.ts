@@ -56,7 +56,11 @@ export class RemoteSource implements RulesetSource {
     this.#timer.unref();
     if (subscribe) {
       this.#unsubscribe = subscribe.call(this.options.channel, {
-        changed: () => void this.refresh(),
+        changed: (version) => {
+          // A re-announcement of the ruleset we already serve needs no fetch.
+          if (version !== undefined && this.#loadedAt && version === this.#ruleset.version) return;
+          void this.refresh();
+        },
         connected: (up) => {
           this.#streaming = up;
         },
