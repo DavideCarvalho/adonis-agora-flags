@@ -1,5 +1,11 @@
 # @adonis-agora/flags
 
+## 1.2.1
+
+### Patch Changes
+
+- [#52](https://github.com/DavideCarvalho/adonis-agora-flags/pull/52) [`3ecb47d`](https://github.com/DavideCarvalho/adonis-agora-flags/commit/3ecb47d90f71a420a31d9c888ad94c2eb541ac62) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - perf: cut idle Redis and Postgres traffic — throttle `XAUTOCLAIM` in the Redis event relay (0.40 → 0.215 commands/s per sink), stretch `StoreSource` polling to a 60 s fallback while Postgres `LISTEN` is active (0.20 → 0.015 version queries/s), block 30 s instead of 1 s in the tenant Redis control-plane link (1.07 → 0.033 commands/s), reclaim only per `claimIdleMs`, and announce the known ruleset version so unchanged re-announcements stop writing, publishing and re-fetching the ruleset.
+
 ## 1.2.0
 
 ### Minor Changes
