@@ -155,8 +155,17 @@ export class StaticSource extends BaseSource {
 
 export interface StoreSourceOptions {
   environment: string;
-  /** Version poll interval (ms). Default 5000; the fallback when notifications are unavailable. */
+  /**
+   * Version poll interval (ms). Default 5000; the fallback when notifications are unavailable.
+   * When notifications are active the default fallback is 60 s (see `notifyPollIntervalMs`); an
+   * explicit `intervalMs` is always honored.
+   */
   intervalMs?: number;
+  /**
+   * Fallback version poll interval (ms) while notifications (`LISTEN`) are active. Default 60000.
+   * Notifications deliver changes immediately; the timer only covers a missed notification.
+   */
+  notifyPollIntervalMs?: number;
   /**
    * Subscribe to change notifications (Postgres `LISTEN`) for near-instant propagation. Holds one
    * pool connection per process. Default `true` when the store supports it.
@@ -196,7 +205,10 @@ export class StoreSource extends BaseSource {
         this.#fail(error);
       }
     }
-    this.#timer = setInterval(() => void this.refresh(), this.options.intervalMs ?? 5000);
+    const interval =
+      this.options.intervalMs ??
+      (this.#unlisten ? (this.options.notifyPollIntervalMs ?? 60_000) : 5000);
+    this.#timer = setInterval(() => void this.refresh(), interval);
     this.#timer.unref();
   }
 

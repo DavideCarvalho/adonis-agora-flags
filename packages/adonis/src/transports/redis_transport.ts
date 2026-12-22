@@ -21,6 +21,12 @@ export interface RedisTransportOptions {
    * sink has not read them, so size it for the longest outage you want to absorb. Default 1,000,000.
    */
   maxLength?: number;
+  /**
+   * Minimum ms between `XAUTOCLAIM` sweeps per sink. Default: the `leaseMs` passed to `consume`.
+   * Running the sweep more often than the lease can never reclaim a message earlier than its
+   * lease, so the default checks once per lease.
+   */
+  claimIntervalMs?: number;
 }
 
 type StreamEntry = [id: string, fields: string[]];
@@ -36,7 +42,10 @@ export class RedisTransport implements Transport {
   readonly capabilities = { transactional: false, durable: true };
   readonly stream: string;
   readonly #maxLength: number;
+  readonly #claimIntervalMs: number | undefined;
   #groups = new Set<string>();
+  /** Last XAUTOCLAIM sweep per sink (epoch ms). */
+  #lastClaim = new Map<string, number>();
 
   constructor(
     private readonly redis: RedisStreamClient,
@@ -44,6 +53,7 @@ export class RedisTransport implements Transport {
   ) {
     this.stream = options.stream ?? 'agora:flags:events';
     this.#maxLength = options.maxLength ?? 1_000_000;
+    this.#claimIntervalMs = options.claimIntervalMs;
   }
 
   async publish(events: FlagEvent[]): Promise<void> {
@@ -77,19 +87,26 @@ export class RedisTransport implements Transport {
     options: { batchSize: number; leaseMs: number; owner: string },
   ): Promise<Delivery | null> {
     await this.#ensureGroup(sink);
-    // Reclaim entries another consumer leased and abandoned, then read new ones.
-    const claimed = (await this.redis.xautoclaim(
-      this.stream,
-      sink,
-      options.owner,
-      options.leaseMs,
-      '0-0',
-      'COUNT',
-      options.batchSize,
-    )) as [string, StreamEntry[] | null, ...unknown[]];
-    let entries = (claimed?.[1] ?? []).filter((entry): entry is StreamEntry =>
-      Array.isArray(entry),
-    );
+    // Reclaim entries another consumer leased and abandoned, then read new ones. The sweep runs
+    // at most once per claim interval (default: the lease): a message cannot be reclaimed until
+    // its lease expires, so sweeping every poll only burns a Redis command.
+    let entries: StreamEntry[] = [];
+    const now = Date.now();
+    const claimInterval = this.#claimIntervalMs ?? options.leaseMs;
+    const lastClaim = this.#lastClaim.get(sink);
+    if (lastClaim === undefined || now - lastClaim >= claimInterval) {
+      this.#lastClaim.set(sink, now);
+      const claimed = (await this.redis.xautoclaim(
+        this.stream,
+        sink,
+        options.owner,
+        options.leaseMs,
+        '0-0',
+        'COUNT',
+        options.batchSize,
+      )) as [string, StreamEntry[] | null, ...unknown[]];
+      entries = (claimed?.[1] ?? []).filter((entry): entry is StreamEntry => Array.isArray(entry));
+    }
     if (entries.length < options.batchSize) {
       const read = (await this.redis.xreadgroup(
         'GROUP',

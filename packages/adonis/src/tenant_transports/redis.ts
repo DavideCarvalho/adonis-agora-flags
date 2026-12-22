@@ -33,6 +33,8 @@ export interface TenantRedisClient {
   duplicate(): TenantRedisClient;
   subscribe(channel: string): Promise<unknown>;
   on(event: 'message', listener: (channel: string, message: string) => void): unknown;
+  /** Optional: force-close the connection, aborting a blocked XREADGROUP. ioredis exposes it. */
+  disconnect?(): void;
   quit(): Promise<unknown>;
 }
 
@@ -53,6 +55,8 @@ export interface RedisTenantTransportOptions {
   maxAttempts?: number;
   /** Control-plane: a message pending longer than this is reclaimed from a dead consumer (ms). Default 60000. */
   claimIdleMs?: number;
+  /** Control-plane: how long an idle `XREADGROUP` blocks before looping (ms). Default 30000. */
+  blockMs?: number;
 }
 
 /** The keys both sides agree on. */
@@ -125,6 +129,8 @@ async function xaddMessage(
 class RedisRulesetChannel implements RulesetChannel {
   readonly driver = 'redis';
   #announcedAt = 0;
+  /** Last ruleset version this tenant has fetched or been told it has. */
+  #knownVersion: string | undefined;
   readonly #keys: ReturnType<typeof redisKeys>;
 
   constructor(
@@ -136,16 +142,20 @@ class RedisRulesetChannel implements RulesetChannel {
   }
 
   /** Asks the control-plane to (re)write this partition's ruleset key and keep it current. */
-  async #announce(force = false) {
+  async #announce(force = false, version = this.#knownVersion) {
     const refresh = this.options.refreshMs ?? 60_000;
     if (!force && Date.now() - this.#announcedAt < refresh) return;
     this.#announcedAt = Date.now();
     await xaddMessage(this.redis, this.ctx, this.options, 'ruleset', {
       capabilities: this.ctx.capabilities ?? [],
+      // The version the tenant already has: the control-plane answers with no publish when it
+      // matches, so periodic announces do not trigger a write + broadcast storm.
+      ...(version !== undefined ? { version } : {}),
     });
   }
 
   async fetch(knownVersion: string | undefined): Promise<Ruleset | null> {
+    if (knownVersion !== undefined) this.#knownVersion = knownVersion;
     const first = this.#announcedAt === 0;
     await this.#announce();
     const key = this.#keys.ruleset(this.ctx.partition);
@@ -157,6 +167,7 @@ class RedisRulesetChannel implements RulesetChannel {
     }
     if (raw === null) throw new Error('no ruleset published for this partition yet');
     const ruleset = JSON.parse(raw) as Ruleset;
+    this.#knownVersion = ruleset.version;
     return knownVersion !== undefined && ruleset.version === knownVersion ? null : ruleset;
   }
 
@@ -166,8 +177,12 @@ class RedisRulesetChannel implements RulesetChannel {
     sub.on('message', (channel, payload) => {
       if (channel !== this.#keys.changed) return;
       try {
-        const { partition } = JSON.parse(payload) as { partition?: string };
-        if (partition === this.ctx.partition) listener.changed();
+        const { partition, version } = JSON.parse(payload) as {
+          partition?: string;
+          version?: string;
+        };
+        if (partition === this.ctx.partition)
+          listener.changed(typeof version === 'string' ? version : undefined);
       } catch {
         // not ours
       }
@@ -246,10 +261,13 @@ export class RedisControlPlaneLink implements ControlPlaneLink {
 
   async #run() {
     let lastClaim = 0;
+    const claimIdle = this.options.claimIdleMs ?? 60_000;
+    const blockMs = this.options.blockMs ?? 30_000;
     while (!this.#stopped) {
       try {
         const now = Date.now();
-        if (now - lastClaim > 10_000) {
+        // Sweeping more often than the idle threshold cannot reclaim anything sooner.
+        if (now - lastClaim >= claimIdle) {
           lastClaim = now;
           await this.#reclaim();
         }
@@ -260,7 +278,7 @@ export class RedisControlPlaneLink implements ControlPlaneLink {
           'COUNT',
           100,
           'BLOCK',
-          1000,
+          blockMs,
           'STREAMS',
           this.#keys.inbox,
           '>',
@@ -315,8 +333,9 @@ export class RedisControlPlaneLink implements ControlPlaneLink {
           );
         },
       });
-      if (handled?.message.kind === 'ruleset' && handled.ruleset) {
-        await this.#track(handled.verified.partition, handled.environment, handled.ruleset);
+      if (handled?.message.kind === 'ruleset') {
+        await this.#ensureWatching(handled.verified.partition, handled.environment);
+        if (handled.ruleset) await this.#write(handled.verified.partition, handled.ruleset);
       }
       await this.redis.xack(this.#keys.inbox, this.#keys.group, id);
       this.#attempts.delete(id);
@@ -327,22 +346,21 @@ export class RedisControlPlaneLink implements ControlPlaneLink {
     }
   }
 
-  async #track(partition: string, environment: string, ruleset: Ruleset) {
+  /** Remembers the partition and ensures environment changes are published, even without a write. */
+  #ensureWatching(partition: string, environment: string) {
     this.#partitions.set(partition, environment);
-    await this.#write(partition, ruleset);
-    if (!this.#watching.has(environment)) {
-      this.#watching.set(
-        environment,
-        this.ctx.handler.watchEnvironment(environment, (next) => {
-          for (const [p, env] of this.#partitions) {
-            if (env !== environment) continue;
-            void this.#write(p, next).catch((error) =>
-              this.ctx.logger?.warn(`[flags] redis ruleset publish: ${(error as Error).message}`),
-            );
-          }
-        }),
-      );
-    }
+    if (this.#watching.has(environment)) return;
+    this.#watching.set(
+      environment,
+      this.ctx.handler.watchEnvironment(environment, (next) => {
+        for (const [p, env] of this.#partitions) {
+          if (env !== environment) continue;
+          void this.#write(p, next).catch((error) =>
+            this.ctx.logger?.warn(`[flags] redis ruleset publish: ${(error as Error).message}`),
+          );
+        }
+      }),
+    );
   }
 
   async #write(partition: string, ruleset: Ruleset) {
@@ -366,7 +384,13 @@ export class RedisControlPlaneLink implements ControlPlaneLink {
     this.#stopped = true;
     for (const stop of this.#watching.values()) stop();
     this.#watching.clear();
-    await this.#loop;
+    // Abort a blocked XREADGROUP instead of waiting up to blockMs for it to return.
+    try {
+      this.#reader?.disconnect?.();
+    } catch {
+      // already closed
+    }
+    await this.#loop?.catch(() => {});
     await this.#reader?.quit().catch(() => {});
   }
 }

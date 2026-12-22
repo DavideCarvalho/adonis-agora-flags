@@ -24,9 +24,11 @@ export class FakeRedis implements TenantRedisClient {
   ) {}
   #channels = new Set<string>();
   #handlers: Array<(channel: string, message: string) => void> = [];
+  #disconnected = false;
 
   #check() {
     if (this.state.down) throw new Error('connect ECONNREFUSED');
+    if (this.#disconnected) throw new Error('Connection is closed.');
   }
 
   async xadd(...args: Array<string | number>) {
@@ -130,6 +132,10 @@ export class FakeRedis implements TenantRedisClient {
   on(_event: 'message', listener: (channel: string, message: string) => void) {
     this.#handlers.push(listener);
     return this;
+  }
+
+  disconnect() {
+    this.#disconnected = true;
   }
 
   async quit() {

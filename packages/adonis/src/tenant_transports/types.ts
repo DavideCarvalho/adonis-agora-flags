@@ -48,8 +48,8 @@ export interface TenantPush {
 
 /** Callbacks a watch channel reports to. */
 export interface RulesetChannelListener {
-  /** Something changed on the control-plane: fetch again. */
-  changed(): void;
+  /** Something changed on the control-plane: fetch again. `version` is the announced version when known. */
+  changed(version?: string): void;
   /** The push connection went up (`true`) or down (`false`). */
   connected(up: boolean): void;
   error(error: unknown): void;
