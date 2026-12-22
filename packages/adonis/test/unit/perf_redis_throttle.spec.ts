@@ -21,7 +21,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('flags 1.x Redis command reductions', () => {
+describe('flags Redis command reductions', () => {
   it('sweeps XAUTOCLAIM at most once per lease, not on every consume', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
@@ -60,7 +60,7 @@ describe('flags 1.x Redis command reductions', () => {
     expect(calls.claim).toBe(3);
   });
 
-  it('stretches StoreSource polling while LISTEN is active, honoring explicit intervals', async () => {
+  it('disables StoreSource polling while LISTEN is active, honoring explicit intervals', async () => {
     vi.useFakeTimers();
     const makeStore = (canListen: boolean) => {
       const version = vi.fn(async () => '1');
@@ -79,11 +79,19 @@ describe('flags 1.x Redis command reductions', () => {
     const source = new StoreSource(notified.store as never, { environment: 'production' });
     await source.start();
     expect(source.status().mode).toBe('notify');
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(120_000);
     expect(notified.version).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(50_000);
-    expect(notified.version).toHaveBeenCalledTimes(1);
     await source.stop();
+
+    const fallback = makeStore(true);
+    const fallbackSource = new StoreSource(fallback.store as never, {
+      environment: 'production',
+      notifyPollIntervalMs: 5000,
+    });
+    await fallbackSource.start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fallback.version).toHaveBeenCalledTimes(2);
+    await fallbackSource.stop();
 
     const polling = makeStore(false);
     const pollingSource = new StoreSource(polling.store as never, { environment: 'production' });
@@ -205,7 +213,9 @@ describe('flags 1.x Redis command reductions', () => {
     const publish = vi.spyOn(fake, 'publish');
     const get = vi.spyOn(fake, 'get');
     const xadd = vi.spyOn(fake, 'xadd');
-    await until(() => xadd.mock.calls.length >= 2);
+    // No background announce timer: after the boot announce, waiting past refreshMs adds no traffic.
+    await tick(100);
+    expect(xadd.mock.calls.length).toBe(0);
     expect(set).not.toHaveBeenCalled();
     expect(publish).not.toHaveBeenCalled();
     expect(get).not.toHaveBeenCalled();
@@ -217,5 +227,98 @@ describe('flags 1.x Redis command reductions', () => {
 
     await source.stop();
     await link.close();
+  });
+
+  it('stops Relay.drain after a partial batch instead of consuming an empty page', async () => {
+    const { Relay } = await import('../../src/relay/relay.js');
+    const events = Array.from({ length: 3 }, (_, i) => ({ id: `e${i}` })) as never[];
+    let consumes = 0;
+    let acked = 0;
+    const transport = {
+      name: 'stub',
+      capabilities: { transactional: false, durable: true },
+      async publish() {},
+      async consume(_sink: string, options: { batchSize: number }) {
+        consumes++;
+        const batch = consumes === 1 ? events : [];
+        return {
+          events: batch,
+          async ack() {
+            acked++;
+          },
+          async release() {},
+          async fail() {},
+        };
+      },
+    };
+    const sink = { async write() {} } as never;
+    const relay = new Relay(transport as never, new Map([['s', sink]]), { batchSize: 1000 });
+    const result = await relay.drain('s');
+    expect(result.delivered).toBe(3);
+    expect(result.batches).toBe(1);
+    expect(consumes).toBe(1);
+    expect(acked).toBe(1);
+  });
+
+  it('backs off idle relay drains up to maxRelayIntervalMs and resets on delivery', async () => {
+    const { FlagsWorker } = await import('../../src/relay/worker.js');
+    const { Relay } = await import('../../src/relay/relay.js');
+    let delivered = 0;
+    let consumes = 0;
+    const transport = {
+      name: 'stub',
+      capabilities: { transactional: false, durable: true },
+      async publish() {},
+      async consume() {
+        consumes++;
+        const batch =
+          delivered > 0 ? (Array.from({ length: delivered }, () => ({})) as never[]) : [];
+        delivered = 0;
+        return {
+          events: batch,
+          async ack() {},
+          async release() {},
+          async fail() {},
+        };
+      },
+    };
+    const sink = { async write() {} } as never;
+    const relay = new Relay(transport as never, new Map([['s', sink]]), { batchSize: 1000 });
+    const worker = new FlagsWorker({
+      relay,
+      relayIntervalMs: 5000,
+      maxRelayIntervalMs: 20_000,
+      source: { current: () => ({}) } as never,
+    });
+    let now = 0;
+    // First tick is due immediately; each empty drain doubles the next delay: 10s, 20s cap.
+    await worker.tick(now);
+    expect(consumes).toBe(1);
+    now = 9_999;
+    await worker.tick(now);
+    expect(consumes).toBe(1);
+    now = 10_000;
+    await worker.tick(now);
+    expect(consumes).toBe(2);
+    now = 29_999;
+    await worker.tick(now);
+    expect(consumes).toBe(2);
+    now = 30_000;
+    await worker.tick(now);
+    expect(consumes).toBe(3);
+    now = 49_999;
+    await worker.tick(now);
+    expect(consumes).toBe(3);
+    // A delivery resets the delay to the base interval.
+    delivered = 1;
+    now = 50_000;
+    await worker.tick(now);
+    expect(consumes).toBe(4);
+    now = 54_999;
+    await worker.tick(now);
+    expect(consumes).toBe(4);
+    now = 55_000;
+    await worker.tick(now);
+    expect(consumes).toBe(5);
   });
 });

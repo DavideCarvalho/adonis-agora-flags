@@ -49,13 +49,17 @@ export interface RedisTenantTransportOptions {
   maxLength?: number;
   /** Largest message accepted (bytes). Default 1 MiB. */
   maxMessageBytes?: number;
-  /** Tenant: how often it re-announces itself for ruleset updates (ms). Default 60000. */
+  /**
+   * Tenant: minimum interval between ruleset re-announcements triggered by `fetch` (ms).
+   * Default 60000. There is no background announce timer; boot and fallback polls re-announce at
+   * most this often.
+   */
   refreshMs?: number;
   /** Control-plane: deliveries before a failing message is dead-lettered. Default 5. */
   maxAttempts?: number;
   /** Control-plane: a message pending longer than this is reclaimed from a dead consumer (ms). Default 60000. */
   claimIdleMs?: number;
-  /** Control-plane: how long an idle `XREADGROUP` blocks before looping (ms). Default 30000. */
+  /** Control-plane: how long an idle `XREADGROUP` blocks before looping (ms). Default 300000. */
   blockMs?: number;
 }
 
@@ -188,18 +192,18 @@ class RedisRulesetChannel implements RulesetChannel {
       }
     });
     sub.subscribe(this.#keys.changed).then(
-      () => !stopped && listener.connected(true),
+      () => {
+        if (stopped) return;
+        listener.connected(true);
+        // Re-announce when the subscription comes up if the last announce is stale (throttled by
+        // refreshMs, so a fetch right before subscribe is a no-op). There is no periodic timer:
+        // fallback polls through fetch are what keep the control-plane watching.
+        void this.#announce().catch((error) => listener.error(error));
+      },
       (error: unknown) => listener.error(error),
     );
-    // Keep the announcement fresh (a new token, a restarted control-plane).
-    const timer = setInterval(
-      () => void this.#announce(true).catch((error) => listener.error(error)),
-      this.options.refreshMs ?? 60_000,
-    );
-    timer.unref();
     return () => {
       stopped = true;
-      clearInterval(timer);
       listener.connected(false);
       void sub.quit().catch(() => {});
     };
@@ -262,7 +266,7 @@ export class RedisControlPlaneLink implements ControlPlaneLink {
   async #run() {
     let lastClaim = 0;
     const claimIdle = this.options.claimIdleMs ?? 60_000;
-    const blockMs = this.options.blockMs ?? 30_000;
+    const blockMs = this.options.blockMs ?? 300_000;
     while (!this.#stopped) {
       try {
         const now = Date.now();

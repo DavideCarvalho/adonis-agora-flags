@@ -156,14 +156,15 @@ export class StaticSource extends BaseSource {
 export interface StoreSourceOptions {
   environment: string;
   /**
-   * Version poll interval (ms). Default 5000; the fallback when notifications are unavailable.
-   * When notifications are active the default fallback is 60 s (see `notifyPollIntervalMs`); an
-   * explicit `intervalMs` is always honored.
+   * Version poll interval (ms). Default 5000 when notifications are unavailable. While
+   * notifications (`LISTEN`) are active this timer is disabled by default; set it explicitly to
+   * poll anyway.
    */
   intervalMs?: number;
   /**
-   * Fallback version poll interval (ms) while notifications (`LISTEN`) are active. Default 60000.
-   * Notifications deliver changes immediately; the timer only covers a missed notification.
+   * Fallback version poll interval (ms) while notifications (`LISTEN`) are active. Default 0:
+   * notifications are the only refresh trigger. Set a positive value to cover missed
+   * notifications (for example after a database connection drop).
    */
   notifyPollIntervalMs?: number;
   /**
@@ -206,10 +207,11 @@ export class StoreSource extends BaseSource {
       }
     }
     const interval =
-      this.options.intervalMs ??
-      (this.#unlisten ? (this.options.notifyPollIntervalMs ?? 60_000) : 5000);
-    this.#timer = setInterval(() => void this.refresh(), interval);
-    this.#timer.unref();
+      this.options.intervalMs ?? (this.#unlisten ? (this.options.notifyPollIntervalMs ?? 0) : 5000);
+    if (interval > 0) {
+      this.#timer = setInterval(() => void this.refresh(), interval);
+      this.#timer.unref();
+    }
   }
 
   refresh(): Promise<boolean> {

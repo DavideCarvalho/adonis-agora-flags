@@ -59,9 +59,10 @@ export class Relay {
     const sink = this.sinks.get(name);
     if (!sink) throw new Error(`unknown sink "${name}"`);
     const result: DrainResult = { sink: name, delivered: 0, batches: 0, busy: false };
+    const batchSize = sink.batchSize ?? this.options.batchSize ?? 1000;
     for (let i = 0; i < maxBatches; i++) {
       const delivery = await this.transport.consume!(name, {
-        batchSize: sink.batchSize ?? this.options.batchSize ?? 1000,
+        batchSize,
         leaseMs: this.options.leaseMs ?? 60_000,
         owner: this.owner,
       });
@@ -78,6 +79,8 @@ export class Relay {
         await delivery.ack();
         result.delivered += delivery.events.length;
         result.batches++;
+        // A batch smaller than requested means the log is caught up: skip the empty consume.
+        if (delivery.events.length < batchSize) break;
       } catch (error) {
         await delivery.fail(error);
         result.error = error instanceof Error ? error.message : String(error);

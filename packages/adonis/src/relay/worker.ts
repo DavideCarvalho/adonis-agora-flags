@@ -16,6 +16,12 @@ export interface WorkerOptions {
   relay?: Relay;
   /** Default drain interval per sink (ms). */
   relayIntervalMs?: number;
+  /**
+   * Upper bound (ms) for idle relay backoff per sink. An empty drain doubles the next delay from
+   * the sink's interval up to this cap; a drain that delivers events resets it. Default 30000.
+   * Set 0 to disable backoff (poll at the configured interval).
+   */
+  maxRelayIntervalMs?: number;
   admin?: FlagsAdmin;
   source: RulesetSource;
   /** The environment this process reads (results default to it). */
@@ -49,6 +55,7 @@ export type TaskName = 'relay' | 'schedules' | 'results' | 'maintenance';
 export class FlagsWorker {
   #timer: NodeJS.Timeout | undefined;
   #nextRun = new Map<string, number>();
+  #relayIdle = new Map<string, number>();
   #running = false;
 
   constructor(readonly options: WorkerOptions) {}
@@ -69,8 +76,16 @@ export class FlagsWorker {
       const relay = this.options.relay;
       if (relay) {
         for (const name of relay.sinkNames) {
-          const interval = relay.sink(name)?.intervalMs ?? this.options.relayIntervalMs ?? 5000;
-          if (this.#due(`relay:${name}`, interval, now)) await this.relaySink(name);
+          const base = relay.sink(name)?.intervalMs ?? this.options.relayIntervalMs ?? 5000;
+          const key = `relay:${name}`;
+          if (!this.#due(key, base, now)) continue;
+          const result = await this.relaySink(name);
+          const max = this.options.maxRelayIntervalMs ?? 30_000;
+          const empty = result !== undefined && result.delivered === 0 && !result.error;
+          const idle = empty ? (this.#relayIdle.get(key) ?? 0) + 1 : 0;
+          this.#relayIdle.set(key, idle);
+          const delay = idle > 0 && max > base ? Math.min(base * 2 ** idle, max) : base;
+          this.#nextRun.set(key, now + delay);
         }
       }
       if (this.options.admin && this.#due('schedules', 15_000, now)) await this.runSchedules();
