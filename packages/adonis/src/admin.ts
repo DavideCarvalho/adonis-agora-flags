@@ -56,8 +56,7 @@ export class ForbiddenError extends Error {
 }
 
 export type ProposeResult =
-  | { status: 'applied'; version: string }
-  | { status: 'pending'; request: ChangeRequest };
+  { status: 'applied'; version: string } | { status: 'pending'; request: ChangeRequest };
 
 /** The definition a declared flag starts with when it is first edited. */
 export function definitionFromDeclaration(declaration: FlagDeclaration): FlagDefinition {

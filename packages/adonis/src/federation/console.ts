@@ -257,9 +257,7 @@ export const ACTIONS = [
 ] as const;
 
 export type ConsoleHandlerName =
-  | (typeof STORE_READS)[number]
-  | (typeof APP_READS)[number]
-  | (typeof ACTIONS)[number];
+  (typeof STORE_READS)[number] | (typeof APP_READS)[number] | (typeof ACTIONS)[number];
 
 const STORE_READ_SET: ReadonlySet<string> = new Set(STORE_READS);
 const APP_READ_SET: ReadonlySet<string> = new Set(APP_READS);

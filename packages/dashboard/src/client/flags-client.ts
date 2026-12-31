@@ -18,12 +18,7 @@ import {
 // ── Ruleset (mirrors `@adonis-agora/flags-core`'s `ruleset.ts`; plain JSON) ─────────────────────
 
 export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 export type ConditionValue = string | number | boolean;
 
@@ -426,8 +421,7 @@ export interface Ops {
 
 /** What every write answers: applied now, or filed for a second person's approval. */
 export type WriteResult =
-  | { status: 'applied'; version: string }
-  | { status: 'pending'; request: ChangeRequest };
+  { status: 'applied'; version: string } | { status: 'pending'; request: ChangeRequest };
 
 // ── Deployment config ─────────────────────────────────────────────────────────────────────────
 
