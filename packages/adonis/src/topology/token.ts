@@ -26,9 +26,7 @@ export const CONSOLE_SCOPES = {
  * object with `get()`.
  */
 export type TenantTokenSource =
-  | string
-  | (() => Promise<string>)
-  | { get(): Promise<string>; invalidate?(): void };
+  string | (() => Promise<string>) | { get(): Promise<string>; invalidate?(): void };
 
 /** @internal What the wire layer uses: a getter, plus a way to drop a cached token after a 401. */
 export interface TokenSource {

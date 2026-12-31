@@ -13,12 +13,7 @@ export const RULESET_SCHEMA_VERSION = 1;
 
 /** Any JSON value a variant can carry. */
 export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 /** Attribute operators. Every condition can be inverted with `negate`. */
 export const OPERATORS = [

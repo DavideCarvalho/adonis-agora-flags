@@ -35,9 +35,7 @@ export interface DurableBroadcast {
 }
 
 type BroadcastOption =
-  | DurableBroadcast
-  | ((ctx: { app: unknown }) => Promise<DurableBroadcast>)
-  | false;
+  DurableBroadcast | ((ctx: { app: unknown }) => Promise<DurableBroadcast>) | false;
 
 export interface DurableTenantTransportOptions {
   /**

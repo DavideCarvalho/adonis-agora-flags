@@ -24,20 +24,11 @@ export interface EvaluationContext {
 
 /** OpenFeature resolution reasons this engine produces. */
 export type EvaluationReason =
-  | 'STATIC'
-  | 'DEFAULT'
-  | 'TARGETING_MATCH'
-  | 'SPLIT'
-  | 'DISABLED'
-  | 'ERROR';
+  'STATIC' | 'DEFAULT' | 'TARGETING_MATCH' | 'SPLIT' | 'DISABLED' | 'ERROR';
 
 /** OpenFeature error codes this engine produces. */
 export type EvaluationErrorCode =
-  | 'FLAG_NOT_FOUND'
-  | 'PARSE_ERROR'
-  | 'TYPE_MISMATCH'
-  | 'TARGETING_KEY_MISSING'
-  | 'GENERAL';
+  'FLAG_NOT_FOUND' | 'PARSE_ERROR' | 'TYPE_MISMATCH' | 'TARGETING_KEY_MISSING' | 'GENERAL';
 
 export type FlagMetadata = Record<string, string | number | boolean>;
 
