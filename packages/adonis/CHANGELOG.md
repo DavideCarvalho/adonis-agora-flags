@@ -1,5 +1,11 @@
 # @adonis-agora/flags
 
+## 1.2.2
+
+### Patch Changes
+
+- [#54](https://github.com/DavideCarvalho/adonis-agora-flags/pull/54) [`3915381`](https://github.com/DavideCarvalho/adonis-agora-flags/commit/391538107a93c0807486207383d53f69403e7688) Thanks [@DavideCarvalho](https://github.com/DavideCarvalho)! - Accept current `@duckdb/node-api` releases, 2.0 included, as a peer. DuckDB publishes every version as a prerelease (`2.0.1-r.2`), and npm only matches a prerelease that the range names.
+
 ## 1.2.1
 
 ### Patch Changes
