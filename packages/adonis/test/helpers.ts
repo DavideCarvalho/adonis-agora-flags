@@ -88,7 +88,7 @@ export async function mysqlDb(name: string): Promise<TestDb> {
     port: Number(parsed.port),
     user: decodeURIComponent(parsed.username),
     password: decodeURIComponent(parsed.password),
-    // mysql2 >= 3.27 asks for `allowPublicKeyRetrieval` to log in without TLS; the server is a local
+    // mysql2 >= 3.26 asks for `allowPublicKeyRetrieval` to log in without TLS; the server is a local
     // throwaway container.
     allowPublicKeyRetrieval: true,
   };
